@@ -1,7 +1,7 @@
 {
   "name": "agy-monitor",
-  "version": "1.0.0",
-  "description": "Watch commands and files from an agy or agyq session and wake the session with paced notifications.",
+  "version": "2.0.0",
+  "description": "Connect agy and agyq to shared wsh memory and wsh monitor watches.",
   "author": "DevNewbie1826",
   "repository": "https://github.com/DevNewbie1826/agy-monitor",
   "logo": "assets/logo.svg"

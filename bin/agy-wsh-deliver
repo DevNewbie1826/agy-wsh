@@ -13,12 +13,12 @@ done
 root="$(CDPATH= cd -- "$(dirname -- "$src")/.." && pwd)"
 
 if command -v node >/dev/null 2>&1; then
-  exec node "$root/lib/cli.mjs" "$@"
+  exec node "$root/lib/deliver.mjs" "$@"
 fi
 for candidate in /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node "${HOME:-}/.local/node/bin/node"; do
   if [ -x "$candidate" ]; then
-    exec "$candidate" "$root/lib/cli.mjs" "$@"
+    exec "$candidate" "$root/lib/deliver.mjs" "$@"
   fi
 done
-echo "agy-monitor: node (>=18) is required on PATH" >&2
+echo "agy-wsh-deliver: node (>=18) is required on PATH" >&2
 exit 127
