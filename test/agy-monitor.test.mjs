@@ -682,3 +682,99 @@ test("PreInvocation fails open when only wsh skills hangs or fails, preserving m
   assert.equal(r3.injectSteps?.length, 1);
   assert.match(r3.injectSteps[0].systemMessage.systemMessage, /- review: Review diffs/);
 });
+
+test("Overlapping PreInvocation and PostToolUse hooks preserve newer state fields without clobbering", async (t) => {
+  const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
+  const skillsFile = join(appDataDir, "race-skills.json");
+  const delayFile = join(appDataDir, "race-delay.txt");
+  const startedFile = join(appDataDir, "race-started.txt");
+  const waitForFile = async (file) => {
+    for (let i = 0; i < 200; i += 1) {
+      try {
+        readFileSync(file);
+        return;
+      } catch (error) {
+        if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error;
+      }
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`timed out waiting for ${file}`);
+  };
+  writeFileSync(
+    skillsFile,
+    JSON.stringify({ revision: "r1", skills: [{ name: "probe", description: "Probe ONE", origin: "global", path: "/wsh/probe/SKILL.md" }] }),
+  );
+  writeFileSync(delayFile, "350");
+
+  makeFakeBin(
+    binDir,
+    "wsh",
+    `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    if (args[0] === "memory" && args[1] === "projection") {
+      process.stdout.write(JSON.stringify({ revision: "m1", text: "" }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "monitor" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ monitors: [] }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "skills" && args[1] === "list") {
+      const payload = fs.readFileSync(${JSON.stringify(skillsFile)}, "utf8");
+      const delay = Number.parseInt(fs.readFileSync(${JSON.stringify(delayFile)}, "utf8").trim(), 10) || 0;
+      if (delay > 0) fs.writeFileSync(${JSON.stringify(startedFile)}, "1");
+      setTimeout(() => {
+        process.stdout.write(payload + "\\n");
+        process.exit(0);
+      }, delay);
+      return;
+    }
+    process.exit(2);
+    `,
+  );
+
+  const env = {
+    PATH: `${binDir}:${process.env.PATH}`,
+    PLUGIN_ROOT: REPO_ROOT,
+    PLUGIN_DATA: pluginData,
+  };
+
+  // Scenario A: slow PreInvocation (v1) finishes after fast PreInvocation (v2) -> must not revert skillsRevision to v1
+  const payloadA = { conversationId: "conv-race-a", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
+  const slowP = handlePreInvocation({ payload: payloadA, env, serverInstanceId: "1:slow" });
+  await waitForFile(startedFile);
+  writeFileSync(
+    skillsFile,
+    JSON.stringify({ revision: "r2", skills: [{ name: "probe", description: "Probe TWO", origin: "global", path: "/wsh/probe/SKILL.md" }] }),
+  );
+  writeFileSync(delayFile, "0");
+  const fast1 = await handlePreInvocation({ payload: payloadA, env, serverInstanceId: "1:fast" });
+  assert.match(fast1.injectSteps[0].systemMessage.systemMessage, /Probe TWO/);
+  await slowP;
+  // Next turn sees v2 already persisted -> no duplicate injection
+  assert.deepEqual(await handlePreInvocation({ payload: payloadA, env, serverInstanceId: "1:fast" }), {});
+
+  // Scenario B: PostToolUse (hasWatches=true) runs while PreInvocation is awaiting wsh -> PreInvocation must preserve hasWatches=true
+  rmSync(startedFile, { force: true });
+  writeFileSync(delayFile, "350");
+  const payloadB = { conversationId: "conv-race-b", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
+  const preP = handlePreInvocation({ payload: payloadB, env, serverInstanceId: "2:pre" });
+  await waitForFile(startedFile);
+  handlePostToolUse({
+    payload: {
+      conversationId: "conv-race-b",
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: 'wsh monitor watch --path a.txt --description "race" --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver --persistent' },
+      },
+    },
+    env,
+    serverInstanceId: "2:post",
+  });
+  await preP;
+  const savedB = JSON.parse(readFileSync(join(pluginData, "conversations", "conv-race-b.json"), "utf8"));
+  assert.equal(savedB.hasWatches, true);
+  assert.equal(savedB.serverInstanceId, "2:post");
+  assert.equal(typeof savedB.skillsRevision, "string");
+});
