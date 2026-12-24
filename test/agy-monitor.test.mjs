@@ -443,6 +443,33 @@ test("PreInvocation injects filtered wsh skills once, re-injects only when visib
   mkdirSync(agyPluginData, { recursive: true });
   mkdirSync(agyqPluginData, { recursive: true });
 
+  // Create real on-disk native skill entries (normal dirs and symlinks) and .wsh/skills entries
+  const projAgentsFile = join(projectDir, ".agents", "skills", "proj-agents", "SKILL.md");
+  const globalAgentsFile = join(agyHome, ".agents", "skills", "global-agents", "SKILL.md");
+  const sharedDir = join(root, "shared-skills");
+  const projSymlinkTarget = join(sharedDir, "proj-symlink");
+  const globalSymlinkTarget = join(sharedDir, "global-symlink");
+  const projOverrideWshFile = join(projectDir, ".wsh", "skills", "same-name", "SKILL.md");
+  const projOverrideAgentsFile = join(projectDir, ".agents", "skills", "same-name", "SKILL.md");
+  for (const dir of [
+    join(projectDir, ".agents", "skills", "proj-agents"),
+    join(agyHome, ".agents", "skills", "global-agents"),
+    projSymlinkTarget,
+    globalSymlinkTarget,
+    join(projectDir, ".wsh", "skills", "same-name"),
+    join(projectDir, ".agents", "skills", "same-name"),
+  ]) {
+    mkdirSync(dir, { recursive: true });
+  }
+  writeFileSync(projAgentsFile, "# proj-agents\n");
+  writeFileSync(globalAgentsFile, "# global-agents\n");
+  writeFileSync(join(projSymlinkTarget, "SKILL.md"), "# proj-symlink\n");
+  writeFileSync(join(globalSymlinkTarget, "SKILL.md"), "# global-symlink\n");
+  writeFileSync(projOverrideWshFile, "# same-name wsh\n");
+  writeFileSync(projOverrideAgentsFile, "# same-name agents\n");
+  symlinkSync(projSymlinkTarget, join(projectDir, ".agents", "skills", "proj-symlink"));
+  symlinkSync(globalSymlinkTarget, join(agyHome, ".agents", "skills", "global-symlink"));
+
   const baseSkills = [
     { name: "codemode", description: "Excluded codemode", origin: "builtin", path: "/wsh/builtin-skills/codemode/SKILL.md" },
     { name: "todo", description: "Excluded todo", origin: "builtin", path: "/wsh/builtin-skills/todo/SKILL.md" },
@@ -450,10 +477,13 @@ test("PreInvocation injects filtered wsh skills once, re-injects only when visib
     { name: "orchestration", description: "Excluded orchestration", origin: "builtin", path: "/wsh/builtin-skills/orchestration/SKILL.md" },
     { name: "review", description: "Review diffs\nagainst requirements", origin: "builtin", path: "/wsh/builtin-skills/review/SKILL.md" },
     { name: "debugging", description: "Debug runtime issues", origin: "builtin", path: "/wsh/builtin-skills/debugging/SKILL.md" },
-    { name: "proj-agents", description: "Already discovered by agy", origin: "project", path: join(projectDir, ".agents", "skills", "proj-agents", "SKILL.md") },
+    { name: "proj-agents", description: "Already discovered by agy", origin: "project", path: realpathSync(projAgentsFile) },
+    { name: "proj-symlink", description: "Symlinked project skill", origin: "project", path: realpathSync(join(projSymlinkTarget, "SKILL.md")) },
+    { name: "same-name", description: "Project wsh skill chosen over .agents/skills", origin: "project", path: realpathSync(projOverrideWshFile) },
     { name: "proj-wsh", description: "Project wsh-only skill", origin: "project", path: join(projectDir, ".wsh", "skills", "proj-wsh", "SKILL.md") },
     { name: "global-wsh", description: "Global wsh skill", origin: "global", path: join(agyHome, ".wsh", "skills", "global-wsh", "SKILL.md") },
-    { name: "global-agents", description: "Global agents skill", origin: "global", path: join(agyHome, ".agents", "skills", "global-agents", "SKILL.md") },
+    { name: "global-agents", description: "Global agents skill", origin: "global", path: realpathSync(globalAgentsFile) },
+    { name: "global-symlink", description: "Symlinked global skill", origin: "global", path: realpathSync(join(globalSymlinkTarget, "SKILL.md")) },
   ];
   writeFileSync(skillsFile, JSON.stringify({ revision: "s1", skills: baseSkills }));
 
@@ -498,13 +528,16 @@ test("PreInvocation injects filtered wsh skills once, re-injects only when visib
   assert.match(msg1, /- review: Review diffs against requirements/);
   assert.match(msg1, /- debugging: Debug runtime issues/);
   assert.match(msg1, /- proj-wsh: Project wsh-only skill/);
+  assert.match(msg1, /- same-name: Project wsh skill chosen over \.agents\/skills/);
   assert.match(msg1, /- global-wsh: Global wsh skill/);
   assert.doesNotMatch(msg1, /- codemode:/);
   assert.doesNotMatch(msg1, /- todo:/);
   assert.doesNotMatch(msg1, /- goal:/);
   assert.doesNotMatch(msg1, /- orchestration:/);
   assert.doesNotMatch(msg1, /- proj-agents:/);
+  assert.doesNotMatch(msg1, /- proj-symlink:/);
   assert.doesNotMatch(msg1, /- global-agents:/);
+  assert.doesNotMatch(msg1, /- global-symlink:/);
 
   // Turn 2 (unchanged): injects nothing
   assert.deepEqual(await handlePreInvocation({ payload, env: agyEnv, serverInstanceId: "1:a" }), {});
@@ -548,14 +581,22 @@ test("PreInvocation injects filtered wsh skills once, re-injects only when visib
   assert.equal(rq1.injectSteps?.length, 1);
   const msgQ1 = rq1.injectSteps[0].systemMessage.systemMessage;
   assert.doesNotMatch(msgQ1, /- proj-agents:/);
+  assert.doesNotMatch(msgQ1, /- proj-symlink:/);
+  assert.match(msgQ1, /- same-name: Project wsh skill chosen over \.agents\/skills/);
   assert.match(msgQ1, /- global-agents: Global agents skill/);
+  assert.match(msgQ1, /- global-symlink: Symlinked global skill/);
 
-  // Symlinked ~/.agents/skills directory: wsh emits canonical realpath, agy still deduplicates it
+  // Symlinked ~/.agents/skills directory itself: wsh emits canonical realpath, agy still deduplicates it
+  const agyHome2 = join(root, "fake-home-symlink-dir");
+  const agyAppData2 = join(agyHome2, ".gemini", "antigravity-cli");
+  const agyPluginData2 = join(agyAppData2, "plugin_data", "agy-monitor");
   const realGlobalSkillsTarget = join(root, "shared-agents-skills");
-  mkdirSync(realGlobalSkillsTarget, { recursive: true });
-  mkdirSync(join(agyHome, ".agents"), { recursive: true });
-  symlinkSync(realGlobalSkillsTarget, join(agyHome, ".agents", "skills"));
-  const canonicalGlobalSkillPath = join(realpathSync(realGlobalSkillsTarget), "symlinked-global", "SKILL.md");
+  mkdirSync(agyPluginData2, { recursive: true });
+  mkdirSync(join(realGlobalSkillsTarget, "symlinked-global"), { recursive: true });
+  writeFileSync(join(realGlobalSkillsTarget, "symlinked-global", "SKILL.md"), "# symlinked-global\n");
+  mkdirSync(join(agyHome2, ".agents"), { recursive: true });
+  symlinkSync(realGlobalSkillsTarget, join(agyHome2, ".agents", "skills"));
+  const canonicalGlobalSkillPath = realpathSync(join(realGlobalSkillsTarget, "symlinked-global", "SKILL.md"));
   writeFileSync(
     skillsFile,
     JSON.stringify({
@@ -568,7 +609,12 @@ test("PreInvocation injects filtered wsh skills once, re-injects only when visib
   );
   const rSym = await handlePreInvocation({
     payload: { ...payload, conversationId: "conv-skills-symlink" },
-    env: agyEnv,
+    env: {
+      PATH: `${binDir}:${process.env.PATH}`,
+      PLUGIN_ROOT: REPO_ROOT,
+      PLUGIN_DATA: agyPluginData2,
+      ANTIGRAVITY_APP_DATA_DIR: agyAppData2,
+    },
     serverInstanceId: "1:s",
   });
   assert.equal(rSym.injectSteps?.length, 1);
