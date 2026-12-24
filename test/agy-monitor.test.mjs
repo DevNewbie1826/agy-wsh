@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -549,6 +549,31 @@ test("PreInvocation injects filtered wsh skills once, re-injects only when visib
   const msgQ1 = rq1.injectSteps[0].systemMessage.systemMessage;
   assert.doesNotMatch(msgQ1, /- proj-agents:/);
   assert.match(msgQ1, /- global-agents: Global agents skill/);
+
+  // Symlinked ~/.agents/skills directory: wsh emits canonical realpath, agy still deduplicates it
+  const realGlobalSkillsTarget = join(root, "shared-agents-skills");
+  mkdirSync(realGlobalSkillsTarget, { recursive: true });
+  mkdirSync(join(agyHome, ".agents"), { recursive: true });
+  symlinkSync(realGlobalSkillsTarget, join(agyHome, ".agents", "skills"));
+  const canonicalGlobalSkillPath = join(realpathSync(realGlobalSkillsTarget), "symlinked-global", "SKILL.md");
+  writeFileSync(
+    skillsFile,
+    JSON.stringify({
+      revision: "s4",
+      skills: [
+        { name: "review", description: "Review diffs", origin: "builtin", path: "/wsh/builtin-skills/review/SKILL.md" },
+        { name: "symlinked-global", description: "Via symlinked dir", origin: "global", path: canonicalGlobalSkillPath },
+      ],
+    }),
+  );
+  const rSym = await handlePreInvocation({
+    payload: { ...payload, conversationId: "conv-skills-symlink" },
+    env: agyEnv,
+    serverInstanceId: "1:s",
+  });
+  assert.equal(rSym.injectSteps?.length, 1);
+  assert.match(rSym.injectSteps[0].systemMessage.systemMessage, /- review: Review diffs/);
+  assert.doesNotMatch(rSym.injectSteps[0].systemMessage.systemMessage, /- symlinked-global:/);
 });
 
 test("PreInvocation fails open when only wsh skills hangs or fails, preserving memory and watches and recovering next turn", async (t) => {
