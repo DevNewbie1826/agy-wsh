@@ -1,11 +1,11 @@
 # agy-monitor
 
-An `agy` and `agyq` plugin that connects conversations to `wsh memory` and `wsh monitor`. All memory storage, watching, pacing, batching, and persistence live in `wsh`; this plugin only hooks `agy` into `wsh` and delivers watch notifications back via `agentapi`.
+An `agy` and `agyq` plugin that connects conversations to `wsh memory`, `wsh monitor`, and `wsh skills`. All memory storage, watching, pacing, batching, persistence, and skill discovery live in `wsh`; this plugin only hooks `agy` into `wsh` and delivers watch notifications back via `agentapi`.
 
 ## Requirements
 
 - `agy` (or `agyq`) CLI
-- `wsh` on `PATH` with `wsh memory` and `wsh monitor`
+- `wsh` on `PATH` with `wsh memory`, `wsh monitor`, and `wsh skills`
 - Node.js 18+ on `PATH` (Linux or macOS)
 
 ## Install
@@ -26,6 +26,8 @@ No MCP server or extra configuration is needed. If `wsh` is missing or too old, 
 ## What it provides
 
 - **Automatic shared memory**: on conversation start, `wsh memory projection` injects project and global memory automatically. When memory changes later, subsequent turns receive only the delta (`--since`).
+- **Automatic shared skills**: on conversation start, `wsh skills list` injects the available wsh skill names and one-line descriptions once (excluding wsh-only skills and skills `agy` already discovers natively), re-injecting only when the list changes.
+- **Skills guide (`wsh-skills`)**: guides the agent to read wsh skills and references on demand via `wsh skills read`, translate `skill({ name, reference })` calls, and map wsh tools to `agy` tools.
 - **Memory skill (`wsh-memory`)**: guides the agent to search, read, write, edit, and delete shared memory through `wsh memory`.
 - **Monitor skill (`wsh-monitor`)**: guides the agent to start, list, stop, re-arm, and resume command and file watches through `wsh monitor` using `agy-wsh-deliver` (placed on `PATH` automatically).
 - **Owner-message fast wakes**: general persistent watch spacing comes from `~/.wsh/settings.json` (`terminal.monitorWakesPerHour`); pass `--persistent --wakes-per-hour 3600` on an owner-message watch to wake `agy` within seconds.

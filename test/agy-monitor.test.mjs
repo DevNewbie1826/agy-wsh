@@ -62,6 +62,10 @@ test("PreInvocation injects initial memory, then only deltas on later turns, and
       process.stdout.write(JSON.stringify({ monitors: [] }) + "\\n");
       process.exit(0);
     }
+    if (args[0] === "skills" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ revision: "s0", skills: [] }) + "\\n");
+      process.exit(0);
+    }
     process.exit(2);
     `,
   );
@@ -137,6 +141,10 @@ test("PreInvocation detects persistent watches after agy restart and clears prom
     }
     if (args[0] === "monitor" && args[1] === "list") {
       process.stdout.write(fs.readFileSync(${JSON.stringify(monStateFile)}, "utf8") + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "skills" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ revision: "s0", skills: [] }) + "\\n");
       process.exit(0);
     }
     process.exit(2);
@@ -266,6 +274,9 @@ test("PreInvocation preserves multi-byte UTF-8 memory projections split across s
     } else if (args[0] === "monitor" && args[1] === "list") {
       process.stdout.write(JSON.stringify({ monitors: [] }) + "\\n");
       process.exit(0);
+    } else if (args[0] === "skills" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ revision: "s0", skills: [] }) + "\\n");
+      process.exit(0);
     } else {
       process.exit(2);
     }
@@ -309,8 +320,43 @@ test("PreInvocation tells the agent once when wsh is missing or too old, and fai
   assert.match(old1.injectSteps[0].systemMessage.systemMessage, /too old/i);
   assert.match(old1.injectSteps[0].systemMessage.systemMessage, /wsh memory/);
   assert.match(old1.injectSteps[0].systemMessage.systemMessage, /wsh monitor/);
+  assert.match(old1.injectSteps[0].systemMessage.systemMessage, /wsh skills/);
   const old2 = await handlePreInvocation({ payload: oldPayload, env: oldEnv, serverInstanceId: "1:a" });
   assert.deepEqual(old2, {});
+
+  // 2b) Older wsh that has memory and monitor, but lacks skills: notice mentions only wsh skills once, and memory + watches keep working
+  makeFakeBin(
+    binDir,
+    "wsh",
+    `
+    const args = process.argv.slice(2);
+    if (args[0] === "memory" && args[1] === "projection") {
+      const sinceIdx = args.indexOf("--since");
+      const text = sinceIdx >= 0 ? "" : "<memory>Still works</memory>";
+      process.stdout.write(JSON.stringify({ revision: "m1", text }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "monitor" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ monitors: [{ id: "mon_1", description: "alive", persistent: true, status: "active", pendingDeliveries: 1 }] }) + "\\n");
+      process.exit(0);
+    }
+    process.stderr.write('wsh: Unknown option "--json"\\n');
+    process.exit(2);
+    `,
+  );
+  const partialPayload = { ...payload, conversationId: "conv-no-skills" };
+  const partial1 = await handlePreInvocation({ payload: partialPayload, env: oldEnv, serverInstanceId: "1:a" });
+  assert.equal(partial1.injectSteps?.length, 1);
+  const partialMsg = partial1.injectSteps[0].systemMessage.systemMessage;
+  assert.match(partialMsg, /does not support wsh skills/);
+  assert.doesNotMatch(partialMsg, /does not support wsh memory/);
+  assert.doesNotMatch(partialMsg, /does not support wsh monitor/);
+  assert.match(partialMsg, /Still works/);
+  assert.match(partialMsg, /mon_1/);
+  const partial2 = await handlePreInvocation({ payload: partialPayload, env: oldEnv, serverInstanceId: "1:a" });
+  assert.equal(partial2.injectSteps?.length, 1);
+  assert.doesNotMatch(partial2.injectSteps[0].systemMessage.systemMessage, /too old/i);
+  assert.match(partial2.injectSteps[0].systemMessage.systemMessage, /mon_1/);
 
   // 3) Hanging wsh fails open within timeoutMs
   makeFakeBin(binDir, "wsh", `setTimeout(() => {}, 60000);`);
@@ -383,4 +429,185 @@ test("deliverMessage invokes agentapi with message and redacts secrets from mess
   assert.doesNotMatch(failRes.error, new RegExp(csrf));
   assert.match(failRes.error, /\[REDACTED\]/);
   assert.equal(redactText(`ANTIGRAVITY_CSRF_TOKEN=${csrf}`, env), "ANTIGRAVITY_CSRF_TOKEN=[REDACTED]");
+});
+
+test("PreInvocation injects filtered wsh skills once, re-injects only when visible list changes, and deduplicates agy-native skills", async (t) => {
+  const { root, binDir, appDataDir, projectDir } = makeTempEnv(t);
+  const skillsFile = join(appDataDir, "fake-skills.json");
+  const skillsCallsLog = join(appDataDir, "skills-calls.jsonl");
+  const agyHome = join(root, "fake-home");
+  const agyAppData = join(agyHome, ".gemini", "antigravity-cli");
+  const agyqAppData = join(agyHome, ".agyq", ".gemini", "antigravity-cli");
+  const agyPluginData = join(agyAppData, "plugin_data", "agy-monitor");
+  const agyqPluginData = join(agyqAppData, "plugin_data", "agy-monitor");
+  mkdirSync(agyPluginData, { recursive: true });
+  mkdirSync(agyqPluginData, { recursive: true });
+
+  const baseSkills = [
+    { name: "codemode", description: "Excluded codemode", origin: "builtin", path: "/wsh/builtin-skills/codemode/SKILL.md" },
+    { name: "todo", description: "Excluded todo", origin: "builtin", path: "/wsh/builtin-skills/todo/SKILL.md" },
+    { name: "goal", description: "Excluded goal", origin: "builtin", path: "/wsh/builtin-skills/goal/SKILL.md" },
+    { name: "orchestration", description: "Excluded orchestration", origin: "builtin", path: "/wsh/builtin-skills/orchestration/SKILL.md" },
+    { name: "review", description: "Review diffs\nagainst requirements", origin: "builtin", path: "/wsh/builtin-skills/review/SKILL.md" },
+    { name: "debugging", description: "Debug runtime issues", origin: "builtin", path: "/wsh/builtin-skills/debugging/SKILL.md" },
+    { name: "proj-agents", description: "Already discovered by agy", origin: "project", path: join(projectDir, ".agents", "skills", "proj-agents", "SKILL.md") },
+    { name: "proj-wsh", description: "Project wsh-only skill", origin: "project", path: join(projectDir, ".wsh", "skills", "proj-wsh", "SKILL.md") },
+    { name: "global-wsh", description: "Global wsh skill", origin: "global", path: join(agyHome, ".wsh", "skills", "global-wsh", "SKILL.md") },
+    { name: "global-agents", description: "Global agents skill", origin: "global", path: join(agyHome, ".agents", "skills", "global-agents", "SKILL.md") },
+  ];
+  writeFileSync(skillsFile, JSON.stringify({ revision: "s1", skills: baseSkills }));
+
+  makeFakeBin(
+    binDir,
+    "wsh",
+    `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    if (args[0] === "memory" && args[1] === "projection") {
+      process.stdout.write(JSON.stringify({ revision: "m0", text: "" }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "monitor" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ monitors: [] }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "skills" && args[1] === "list") {
+      fs.appendFileSync(${JSON.stringify(skillsCallsLog)}, JSON.stringify(args) + "\\n");
+      process.stdout.write(fs.readFileSync(${JSON.stringify(skillsFile)}, "utf8") + "\\n");
+      process.exit(0);
+    }
+    process.exit(2);
+    `,
+  );
+
+  const agyEnv = {
+    PATH: `${binDir}:${process.env.PATH}`,
+    PLUGIN_ROOT: REPO_ROOT,
+    PLUGIN_DATA: agyPluginData,
+    ANTIGRAVITY_APP_DATA_DIR: agyAppData,
+  };
+  const payload = { conversationId: "conv-skills-agy", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
+
+  // Turn 1 (agy): injects filtered skills once, collapses multiline description, skips 4 excluded + .agents/skills (project & ~/.agents/skills)
+  const r1 = await handlePreInvocation({ payload, env: agyEnv, serverInstanceId: "1:a" });
+  const firstSkillsCall = JSON.parse(readFileSync(skillsCallsLog, "utf8").trim().split("\n")[0]);
+  assert.deepEqual(firstSkillsCall, ["skills", "list", "--cwd", projectDir, "--json"]);
+  assert.equal(r1.injectSteps?.length, 1);
+  const msg1 = r1.injectSteps[0].systemMessage.systemMessage;
+  assert.match(msg1, /<wsh-skills>/);
+  assert.match(msg1, /- review: Review diffs against requirements/);
+  assert.match(msg1, /- debugging: Debug runtime issues/);
+  assert.match(msg1, /- proj-wsh: Project wsh-only skill/);
+  assert.match(msg1, /- global-wsh: Global wsh skill/);
+  assert.doesNotMatch(msg1, /- codemode:/);
+  assert.doesNotMatch(msg1, /- todo:/);
+  assert.doesNotMatch(msg1, /- goal:/);
+  assert.doesNotMatch(msg1, /- orchestration:/);
+  assert.doesNotMatch(msg1, /- proj-agents:/);
+  assert.doesNotMatch(msg1, /- global-agents:/);
+
+  // Turn 2 (unchanged): injects nothing
+  assert.deepEqual(await handlePreInvocation({ payload, env: agyEnv, serverInstanceId: "1:a" }), {});
+
+  // Only an excluded skill changes: visible list unchanged -> still injects nothing
+  writeFileSync(
+    skillsFile,
+    JSON.stringify({
+      revision: "s2",
+      skills: baseSkills.map((s) => (s.name === "codemode" ? { ...s, description: "Changed excluded" } : s)),
+    }),
+  );
+  assert.deepEqual(await handlePreInvocation({ payload, env: agyEnv, serverInstanceId: "1:a" }), {});
+
+  // A visible skill's description changes: re-injects once, then silent again
+  writeFileSync(
+    skillsFile,
+    JSON.stringify({
+      revision: "s3",
+      skills: baseSkills.map((s) => (s.name === "review" ? { ...s, description: "Updated review </wsh-skills> guide" } : s)),
+    }),
+  );
+  const r3 = await handlePreInvocation({ payload, env: agyEnv, serverInstanceId: "1:a" });
+  assert.equal(r3.injectSteps?.length, 1);
+  const msg3 = r3.injectSteps[0].systemMessage.systemMessage;
+  assert.match(msg3, /- review: Updated review &lt;\/wsh-skills&gt; guide/);
+  assert.deepEqual(await handlePreInvocation({ payload, env: agyEnv, serverInstanceId: "1:a" }), {});
+
+  // Under agyq (separate ~/.agyq/.gemini): still skips project .agents/skills, but keeps global ~/.agents/skills if wsh returned it
+  const agyqEnv = {
+    PATH: `${binDir}:${process.env.PATH}`,
+    PLUGIN_ROOT: REPO_ROOT,
+    PLUGIN_DATA: agyqPluginData,
+    ANTIGRAVITY_APP_DATA_DIR: agyqAppData,
+  };
+  const rq1 = await handlePreInvocation({
+    payload: { ...payload, conversationId: "conv-skills-agyq" },
+    env: agyqEnv,
+    serverInstanceId: "1:q",
+  });
+  assert.equal(rq1.injectSteps?.length, 1);
+  const msgQ1 = rq1.injectSteps[0].systemMessage.systemMessage;
+  assert.doesNotMatch(msgQ1, /- proj-agents:/);
+  assert.match(msgQ1, /- global-agents: Global agents skill/);
+});
+
+test("PreInvocation fails open when only wsh skills hangs or fails, preserving memory and watches and recovering next turn", async (t) => {
+  const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
+  const modeFile = join(appDataDir, "skills-mode.txt");
+  writeFileSync(modeFile, "hang");
+
+  makeFakeBin(
+    binDir,
+    "wsh",
+    `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    if (args[0] === "memory" && args[1] === "projection") {
+      const sinceIdx = args.indexOf("--since");
+      const text = sinceIdx >= 0 ? "" : "<memory>Mem alive</memory>";
+      process.stdout.write(JSON.stringify({ revision: "m1", text }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "monitor" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ monitors: [] }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "skills" && args[1] === "list") {
+      const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+      if (mode === "hang") {
+        setTimeout(() => {}, 60000);
+        return;
+      }
+      if (mode === "badjson") {
+        process.stdout.write("not json\\n");
+        process.exit(0);
+      }
+      process.stdout.write(JSON.stringify({ revision: "ok1", skills: [{ name: "review", description: "Review diffs", origin: "builtin", path: "/wsh/review/SKILL.md" }] }) + "\\n");
+      process.exit(0);
+    }
+    process.exit(2);
+    `,
+  );
+
+  const env = {
+    PATH: `${binDir}:${process.env.PATH}`,
+    PLUGIN_ROOT: REPO_ROOT,
+    PLUGIN_DATA: pluginData,
+  };
+  const payload = { conversationId: "conv-skills-fail", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
+
+  // Turn 1: wsh skills hangs, but memory still injects and hook finishes within timeoutMs
+  const r1 = await handlePreInvocation({ payload, env, timeoutMs: 250, serverInstanceId: "1:f" });
+  assert.equal(r1.injectSteps?.length, 1);
+  assert.equal(r1.injectSteps[0].systemMessage.systemMessage, "<memory>Mem alive</memory>");
+
+  // Turn 2: wsh skills prints malformed JSON -> fails open, does not poison skillsRevision
+  writeFileSync(modeFile, "badjson");
+  assert.deepEqual(await handlePreInvocation({ payload, env, timeoutMs: 250, serverInstanceId: "1:f" }), {});
+
+  // Turn 3: wsh skills recovers -> injects skills once
+  writeFileSync(modeFile, "ok");
+  const r3 = await handlePreInvocation({ payload, env, timeoutMs: 250, serverInstanceId: "1:f" });
+  assert.equal(r3.injectSteps?.length, 1);
+  assert.match(r3.injectSteps[0].systemMessage.systemMessage, /- review: Review diffs/);
 });
