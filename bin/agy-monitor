@@ -1,0 +1,24 @@
+#!/bin/sh
+set -eu
+
+src="$0"
+while [ -L "$src" ]; do
+  dir="$(CDPATH= cd -- "$(dirname -- "$src")" && pwd)"
+  target="$(readlink "$src")"
+  case "$target" in
+    /*) src="$target" ;;
+    *) src="$dir/$target" ;;
+  esac
+done
+root="$(CDPATH= cd -- "$(dirname -- "$src")/.." && pwd)"
+
+if command -v node >/dev/null 2>&1; then
+  exec node "$root/lib/cli.mjs" "$@"
+fi
+for candidate in /opt/homebrew/bin/node /usr/local/bin/node /usr/bin/node "${HOME:-}/.local/node/bin/node"; do
+  if [ -x "$candidate" ]; then
+    exec "$candidate" "$root/lib/cli.mjs" "$@"
+  fi
+done
+echo "agy-monitor: node (>=18) is required on PATH" >&2
+exit 127

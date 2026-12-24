@@ -1,0 +1,30 @@
+{
+  "agy-monitor": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./bin/hook SessionStart",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./bin/hook PreInvocation",
+        "timeout": 10
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "manage_task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./bin/hook PostToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
