@@ -1,9 +1,9 @@
 {
   "name": "agy-monitor",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "Watch commands and files from an agy session and wake the session when something happens.",
+  "description": "Connect agy and agyq sessions to shared wsh memory and wsh monitor watches.",
   "scripts": {
     "test": "node --test test/*.test.mjs"
   },
