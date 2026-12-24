@@ -214,6 +214,78 @@ test("PreInvocation detects persistent watches after agy restart and clears prom
 
   // Next turn on same restarted session 200:s2: no duplicate resume prompt
   assert.deepEqual(await handlePreInvocation({ payload, env, serverInstanceId: "200:s2" }), {});
+
+  // Ephemeral watch with deliveryError and already-ended persistent watch with 0 pending never trigger resume
+  writeFileSync(
+    monStateFile,
+    JSON.stringify({
+      monitors: [
+        { id: "mon_eph1", description: "ephemeral", persistent: false, status: "ended", pendingDeliveries: 0, deliveryError: "exit code 1" },
+        { id: "mon_file1", description: "config watch", persistent: true, status: "ended", pendingDeliveries: 0 },
+      ],
+    }),
+  );
+  assert.deepEqual(
+    await handlePreInvocation({
+      payload: { ...payload, initialNumSteps: 10 },
+      env,
+      serverInstanceId: "300:s3",
+    }),
+    {},
+  );
+  assert.deepEqual(
+    await handlePreInvocation({
+      payload: { ...payload, initialNumSteps: 12 },
+      env,
+      serverInstanceId: "300:s3",
+    }),
+    {},
+  );
+});
+
+test("PreInvocation preserves multi-byte UTF-8 memory projections split across stdout chunks", async (t) => {
+  const { binDir, pluginData, projectDir } = makeTempEnv(t);
+  const koreanText = "<memory>\n" + "한글 메모리 테스트 문장입니다. ".repeat(600) + "\n</memory>";
+
+  makeFakeBin(
+    binDir,
+    "wsh",
+    `
+    const args = process.argv.slice(2);
+    if (args[0] === "memory" && args[1] === "projection") {
+      const buf = Buffer.from(JSON.stringify({ revision: "rev-utf8", text: ${JSON.stringify(koreanText)} }) + "\\n", "utf8");
+      // Write in small odd-byte chunks so multi-byte UTF-8 sequences split across chunk boundaries.
+      let off = 0;
+      const step = () => {
+        if (off >= buf.length) process.exit(0);
+        process.stdout.write(buf.subarray(off, off + 7));
+        off += 7;
+        setImmediate(step);
+      };
+      step();
+    } else if (args[0] === "monitor" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ monitors: [] }) + "\\n");
+      process.exit(0);
+    } else {
+      process.exit(2);
+    }
+    `,
+  );
+
+  const env = {
+    PATH: `${binDir}:${process.env.PATH}`,
+    PLUGIN_ROOT: REPO_ROOT,
+    PLUGIN_DATA: pluginData,
+  };
+  const res = await handlePreInvocation({
+    payload: { conversationId: "conv-utf8", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 },
+    env,
+    serverInstanceId: "1:u",
+  });
+  assert.equal(res.injectSteps?.length, 1);
+  const injected = res.injectSteps[0].systemMessage.systemMessage;
+  assert.equal(injected, koreanText);
+  assert.equal(injected.includes("\uFFFD"), false);
 });
 
 test("PreInvocation tells the agent once when wsh is missing or too old, and fails open when wsh hangs", async (t) => {
