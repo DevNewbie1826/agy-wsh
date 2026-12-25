@@ -738,3 +738,143 @@ test("PreInvocation retries wait briefly when a disconnected persistent watch ha
   assert.equal(waitCalls[0][waitCalls[0].indexOf("--timeout-ms") + 1], "0");
   assert.ok(Number(waitCalls[1][waitCalls[1].indexOf("--timeout-ms") + 1]) > 0);
 });
+
+test("PostToolUse classifies resume/watch by exit-0 prefix and command position, ignoring grep/help/backgrounded/signal results", async (t) => {
+  const { binDir, appDataDir, pluginData } = makeTempEnv(t);
+  const stateFile = join(appDataDir, "wsh-b1-b2.json");
+  const convId = "conv-b1-b2";
+  const activeMonitor = [
+    { id: "mon_b1", owner: convId, description: "watch", persistent: true, status: "active", pendingDeliveries: 0 },
+  ];
+  writeFileSync(stateFile, JSON.stringify({ monitors: activeMonitor, queues: {} }));
+  installContractFakeWsh(binDir, stateFile);
+  const env = { PATH: `${binDir}:${process.env.PATH}`, PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
+
+  // Seed session 100:s1
+  handlePostToolUse({
+    payload: {
+      conversationId: convId,
+      result: "Command exited with code 0.\n",
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: 'wsh monitor watch --path a.txt --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver --persistent' },
+      },
+    },
+    env,
+    serverInstanceId: "100:s1",
+  });
+
+  // On restarted 200:s2, none of these may clear stale serverInstanceId:
+  // (a) grep/echo mentioning wsh monitor resume, (b) --help, (c) resume missing --deliver/--input,
+  // (d) backgrounded resume, (e) signal-killed resume
+  const nonConnectingCalls = [
+    { CommandLine: 'grep "wsh monitor resume --deliver agy-wsh-deliver" README.md', result: "Command exited with code 0.\n" },
+    { CommandLine: 'echo "wsh monitor resume --deliver agy-wsh-deliver"', result: "Command exited with code 0.\n" },
+    { CommandLine: "wsh monitor resume --help", result: "Command exited with code 0.\n" },
+    { CommandLine: 'wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID"', result: "Command exited with code 0.\n" },
+    {
+      CommandLine: 'wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver',
+      result: "Command is still running in background as task t1.\n",
+    },
+    {
+      CommandLine: 'wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver',
+      result: "Command terminated by signal SIGKILL.\n",
+    },
+  ];
+  for (const entry of nonConnectingCalls) {
+    handlePostToolUse({
+      payload: {
+        conversationId: convId,
+        error: "",
+        result: entry.result,
+        toolCall: { name: "run_command", args: { CommandLine: entry.CommandLine } },
+      },
+      env,
+      serverInstanceId: "200:s2",
+    });
+    const stopRes = await handleStop({ payload: makeStopPayload(convId), env, serverInstanceId: "200:s2" });
+    assert.equal(stopRes.decision, "continue", `must still hold after: ${entry.CommandLine} (${entry.result.trim()})`);
+  }
+
+  // Real exit-0 resume whose stdout mentions "Command exited with code 1" MUST be accepted and clear Stop gate
+  handlePostToolUse({
+    payload: {
+      conversationId: convId,
+      error: "",
+      result: "Command exited with code 0.\n\nCommand output:\nResumed mon_b1: Command exited with code 1\n",
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: 'WSH_HOME=/tmp/x wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver' },
+      },
+    },
+    env,
+    serverInstanceId: "200:s2",
+  });
+  assert.deepEqual(
+    await handleStop({ payload: makeStopPayload(convId), env, serverInstanceId: "200:s2" }),
+    {},
+  );
+});
+
+test("Ended persistent watch with pendingDeliveries after agy restart triggers wait retry and Stop hold even without deliveryError", async (t) => {
+  const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
+  const stateFile = join(appDataDir, "wsh-b3.json");
+  const convId = "conv-b3";
+
+  // Seed session 100:s1 with persistent watch
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      waitMode: "inflight_on_zero",
+      monitors: [
+        { id: "mon_end1", owner: convId, description: "offline file", persistent: true, status: "ended", pendingDeliveries: 1 },
+      ],
+      queues: {
+        [convId]: [{ id: "mon_end1", description: "offline file", text: "ENDED_OFFLINE_MSG" }],
+      },
+    }),
+  );
+  installContractFakeWsh(binDir, stateFile);
+  const env = { PATH: `${binDir}:${process.env.PATH}`, PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
+
+  handlePostToolUse({
+    payload: {
+      conversationId: convId,
+      result: "Command exited with code 0.\n",
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: 'wsh monitor watch --path f.txt --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver --persistent' },
+      },
+    },
+    env,
+    serverInstanceId: "100:s1",
+  });
+
+  // On restarted 200:s2: PreInvocation detects ended persistent watch with pendingDeliveries > 0, retries wait and injects message without clobbering serverInstanceId
+  const preRes = await handlePreInvocation({
+    payload: { conversationId: convId, cwd: projectDir, invocationNum: 0, initialNumSteps: 6 },
+    env,
+    serverInstanceId: "200:s2",
+  });
+  assert.equal(preRes.injectSteps?.length, 1);
+  assert.match(preRes.injectSteps[0].systemMessage.systemMessage, /ENDED_OFFLINE_MSG/);
+
+  // If pendingDeliveries is still 1 at Stop (e.g. wait timed out), Stop holds once; once 0, Stop lets go
+  const stopHold = await handleStop({ payload: makeStopPayload(convId), env, serverInstanceId: "200:s2" });
+  assert.equal(stopHold.decision, "continue");
+  assert.match(stopHold.reason, /mon_end1/);
+
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      monitors: [
+        { id: "mon_end1", owner: convId, description: "offline file", persistent: true, status: "ended", pendingDeliveries: 0 },
+      ],
+      queues: {},
+    }),
+  );
+  assert.deepEqual(
+    await handleStop({ payload: makeStopPayload(convId), env, serverInstanceId: "200:s2" }),
+    {},
+  );
+});
