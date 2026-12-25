@@ -1193,3 +1193,135 @@ test("PreInvocation detects transcript CHECKPOINT compaction (turn boundary, mid
     {},
   );
 });
+
+test("PreInvocation retries watch resume after first monitor check fails/times out/missing/too_old without extra monitor calls on normal turns", async (t) => {
+  const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
+  const modeFile = join(appDataDir, "mon-mode.txt");
+  const monCallsLog = join(appDataDir, "mon-calls.jsonl");
+  const watchesFile = join(appDataDir, "watches.json");
+  writeFileSync(
+    watchesFile,
+    JSON.stringify({
+      monitors: [{ id: "mon_persist1", description: "owner watch", persistent: true, status: "active", pendingDeliveries: 0 }],
+    }),
+  );
+
+  makeFakeBin(
+    binDir,
+    "wsh",
+    `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+    if (args[0] === "memory" && args[1] === "projection") {
+      if (mode === "too_old") { process.stderr.write("wsh: unknown subcommand\\n"); process.exit(2); }
+      const sinceIdx = args.indexOf("--since");
+      process.stdout.write(JSON.stringify({ revision: "m1", text: sinceIdx >= 0 ? "" : "" }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "skills" && args[1] === "list") {
+      if (mode === "too_old") { process.stderr.write("wsh: unknown subcommand\\n"); process.exit(2); }
+      process.stdout.write(JSON.stringify({ revision: "s0", skills: [] }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "monitor" && args[1] === "list") {
+      fs.appendFileSync(${JSON.stringify(monCallsLog)}, JSON.stringify({ mode, args }) + "\\n");
+      if (mode === "timeout") { setTimeout(() => {}, 60000); return; }
+      if (mode === "failed") { process.exit(1); }
+      if (mode === "too_old") { process.stderr.write("wsh: unknown subcommand 'monitor'\\n"); process.exit(2); }
+      process.stdout.write(fs.readFileSync(${JSON.stringify(watchesFile)}, "utf8") + "\\n");
+      process.exit(0);
+    }
+    process.exit(2);
+    `,
+  );
+
+  const okEnv = { PATH: `${binDir}:${process.env.PATH}`, PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
+  const missingEnv = { PATH: join(appDataDir, "no-such-bin"), PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
+
+  // 1) timeout, failed, too_old, and missing on Turn 1 of a resumed conversation (initialNumSteps > 2) must NOT lock serverInstanceId
+  for (const kind of ["timeout", "failed", "too_old", "missing"]) {
+    const convId = `conv-f3-${kind}`;
+    const payload = { conversationId: convId, cwd: projectDir, invocationNum: 0, initialNumSteps: 5 };
+    writeFileSync(modeFile, kind === "missing" ? "ok" : kind);
+    const r1 = await handlePreInvocation({
+      payload,
+      env: kind === "missing" ? missingEnv : okEnv,
+      timeoutMs: 150,
+      serverInstanceId: "500:same",
+    });
+    assert.equal(r1.injectSteps?.length, 1);
+    const msg1 = r1.injectSteps[0].systemMessage.systemMessage;
+    assert.doesNotMatch(msg1, /wsh monitor resume/);
+    if (kind === "missing") assert.match(msg1, /wsh is not installed/i);
+    if (kind === "too_old") assert.match(msg1, /too old/i);
+
+    const stateAfter1 = JSON.parse(readFileSync(join(pluginData, "conversations", `${convId}.json`), "utf8"));
+    assert.equal(stateAfter1.serverInstanceId, null, `${kind} must not record serverInstanceId`);
+
+    // Still failing/missing on Turn 2: no duplicate notice or habits, serverInstanceId stays null
+    assert.deepEqual(
+      await handlePreInvocation({
+        payload: { ...payload, initialNumSteps: 6 },
+        env: kind === "missing" ? missingEnv : okEnv,
+        timeoutMs: 150,
+        serverInstanceId: "500:same",
+      }),
+      {},
+    );
+    const stateAfter2 = JSON.parse(readFileSync(join(pluginData, "conversations", `${convId}.json`), "utf8"));
+    assert.equal(stateAfter2.serverInstanceId, null, `${kind} Turn 2 must still not record serverInstanceId`);
+
+    // Same agy process ("500:same"), Turn 3 when wsh recovers -> emits resume instruction, no duplicate notice
+    writeFileSync(modeFile, "ok");
+    const r2 = await handlePreInvocation({
+      payload: { ...payload, initialNumSteps: 7 },
+      env: okEnv,
+      timeoutMs: 500,
+      serverInstanceId: "500:same",
+    });
+    assert.equal(r2.injectSteps?.length, 1);
+    const msg2 = r2.injectSteps[0].systemMessage.systemMessage;
+    assert.match(msg2, /wsh monitor resume/);
+    assert.match(msg2, /mon_persist1/);
+    assert.doesNotMatch(msg2, /wsh is not installed|too old/i);
+
+    // After PostToolUse sees resume, next turn on same server is silent
+    handlePostToolUse({
+      payload: {
+        conversationId: convId,
+        toolCall: { name: "run_command", args: { CommandLine: 'wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver' } },
+      },
+      env: okEnv,
+      serverInstanceId: "500:same",
+    });
+    assert.deepEqual(
+      await handlePreInvocation({
+        payload: { ...payload, initialNumSteps: 9 },
+        env: okEnv,
+        timeoutMs: 500,
+        serverInstanceId: "500:same",
+      }),
+      {},
+    );
+  }
+
+  // 2) Normal conversation without watches (R8): Turn 1 ok records serverInstanceId and Turn 2+ skips monitor list (0 calls)
+  writeFileSync(watchesFile, JSON.stringify({ monitors: [] }));
+  writeFileSync(modeFile, "ok");
+  writeFileSync(monCallsLog, "");
+  const normalPayload = { conversationId: "conv-f3-normal-r8", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
+  await handlePreInvocation({ payload: normalPayload, env: okEnv, serverInstanceId: "600:n1" });
+  const callsAfterTurn1 = readFileSync(monCallsLog, "utf8").trim().split("\n").filter(Boolean).length;
+  assert.equal(callsAfterTurn1, 1);
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...normalPayload, initialNumSteps: 4 }, env: okEnv, serverInstanceId: "600:n1" }),
+    {},
+  );
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...normalPayload, initialNumSteps: 8 }, env: okEnv, serverInstanceId: "600:n1" }),
+    {},
+  );
+  const callsAfterTurn3 = readFileSync(monCallsLog, "utf8").trim().split("\n").filter(Boolean).length;
+  assert.equal(callsAfterTurn3, 1, "normal watch-free conversation must not call monitor list on later turns");
+});
