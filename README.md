@@ -25,6 +25,7 @@ No MCP server or extra configuration is needed. If `wsh` is missing or too old, 
 
 ## What it provides
 
+- **Answer-first & proactive memory**: once per conversation (and again after context compaction), tells `agy` to open each reply with a line of text before tool calls and, when `wsh memory` is available, to check memory before acting and save or fix preferences, decisions, and corrections in place (treating memory as reference only and deferring to workspace or memory rules).
 - **Automatic shared memory**: on conversation start, `wsh memory projection` injects project and global memory automatically. When memory changes later, subsequent turns receive only the delta (`--since`).
 - **Automatic shared skills**: on conversation start, `wsh skills list` injects the available wsh skill names and one-line descriptions once (excluding wsh-only skills and skills `agy` already discovers natively), re-injecting only when the list changes.
 - **Skills guide (`wsh-skills`)**: guides the agent to read wsh skills and references on demand via `wsh skills read`, translate `skill({ name, reference })` calls, and map wsh tools to `agy` tools.
