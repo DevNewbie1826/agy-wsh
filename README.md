@@ -32,4 +32,14 @@ No MCP server or extra configuration is needed. If `wsh` is missing or too old, 
 - **Memory skill (`wsh-memory`)**: guides the agent to search, read, write, edit, and delete shared memory through `wsh memory`.
 - **Monitor skill (`wsh-monitor`)**: guides the agent to start, list, stop, re-arm, and resume command and file watches through `wsh monitor` using `agy-wsh-deliver` (placed on `PATH` automatically).
 - **Owner-message fast wakes**: general persistent watch spacing comes from `~/.wsh/settings.json` (`terminal.monitorWakesPerHour`); pass `--persistent --wakes-per-hour 3600` on an owner-message watch to wake `agy` within seconds.
-- **Restart recovery**: after quitting and resuming `agy`, the plugin detects persistent watches for the conversation and instructs the agent to run `wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver` so watches reattach with fresh credentials and report offline changes once.
+- **Kept messages & restart recovery**: before the first model call of a turn, the plugin fetches any kept watch messages with `wsh monitor wait --owner "$ANTIGRAVITY_CONVERSATION_ID" --timeout-ms 0 --json` and puts them directly into the turn (each once). Before a turn ends, a `Stop` hook checks whether any persistent watch for the conversation has no working delivery door (after an `agy` restart, a monitor restart, or refused deliveries) and holds `agy` once to run `wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver`, then lets it go once connected or already held.
+
+## Restarting from a launcher
+
+`agy` (and `agyq`) runs no hook on `--conversation` resume until a turn actually starts. To restart a conversation so that it reconnects its persistent watches and hears without anybody speaking, pass `--prompt-interactive` to start an initial turn:
+
+```sh
+agy --conversation <id> --prompt-interactive '<text>'
+```
+
+Use `agyq` with the same flags for an `agyq` conversation.
