@@ -1,6 +1,6 @@
 {
   "name": "agy-wsh",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Connect agy and agyq to shared wsh memory, wsh monitor watches, and wsh skills.",
   "author": "DevNewbie1826",
   "repository": "https://github.com/DevNewbie1826/agy-wsh",
