@@ -1,6 +1,6 @@
 {
   "name": "agy-wsh",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "private": true,
   "type": "module",
   "description": "Connect agy and agyq sessions to shared wsh memory, wsh monitor watches, and wsh skills.",
