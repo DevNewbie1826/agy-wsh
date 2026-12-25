@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { deliverMessage } from "../lib/deliver.mjs";
-import { handlePostToolUse, handlePreInvocation } from "../lib/hook.mjs";
+import { handlePostToolUse, handlePreInvocation, handleStop } from "../lib/hook.mjs";
 import { redactText } from "../lib/redact.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -1311,7 +1311,7 @@ test("PreInvocation retries watch resume after first monitor check fails/times o
     const stateAfter2 = JSON.parse(readFileSync(join(pluginData, "conversations", `${convId}.json`), "utf8"));
     assert.equal(stateAfter2.serverInstanceId, null, `${kind} Turn 2 must still not record serverInstanceId`);
 
-    // Same agy process ("500:same"), Turn 3 when wsh recovers -> emits resume instruction, no duplicate notice
+    // Same agy process ("500:same"), Turn 3 when wsh recovers -> PreInvocation keeps serverInstanceId unset (no duplicate prompt) and Stop holds once to resume
     writeFileSync(modeFile, "ok");
     const r2 = await handlePreInvocation({
       payload: { ...payload, initialNumSteps: 7 },
@@ -1319,13 +1319,25 @@ test("PreInvocation retries watch resume after first monitor check fails/times o
       timeoutMs: 500,
       serverInstanceId: "500:same",
     });
-    assert.equal(r2.injectSteps?.length, 1);
-    const msg2 = r2.injectSteps[0].systemMessage.systemMessage;
-    assert.match(msg2, /wsh monitor resume/);
-    assert.match(msg2, /mon_persist1/);
-    assert.doesNotMatch(msg2, /wsh is not installed|too old/i);
+    assert.deepEqual(r2, {});
+    const stop2 = await handleStop({
+      payload: {
+        conversationId: convId,
+        rootConversationId: convId,
+        terminationReason: "NO_TOOL_CALL",
+        continuationActive: false,
+        executionNum: 0,
+        error: "",
+      },
+      env: okEnv,
+      timeoutMs: 500,
+      serverInstanceId: "500:same",
+    });
+    assert.equal(stop2.decision, "continue");
+    assert.match(stop2.reason, /wsh monitor resume/);
+    assert.match(stop2.reason, /mon_persist1/);
 
-    // After PostToolUse sees resume, next turn on same server is silent
+    // After PostToolUse sees resume, next turn and Stop on same server stay silent
     handlePostToolUse({
       payload: {
         conversationId: convId,
@@ -1337,6 +1349,22 @@ test("PreInvocation retries watch resume after first monitor check fails/times o
     assert.deepEqual(
       await handlePreInvocation({
         payload: { ...payload, initialNumSteps: 9 },
+        env: okEnv,
+        timeoutMs: 500,
+        serverInstanceId: "500:same",
+      }),
+      {},
+    );
+    assert.deepEqual(
+      await handleStop({
+        payload: {
+          conversationId: convId,
+          rootConversationId: convId,
+          terminationReason: "NO_TOOL_CALL",
+          continuationActive: false,
+          executionNum: 0,
+          error: "",
+        },
         env: okEnv,
         timeoutMs: 500,
         serverInstanceId: "500:same",

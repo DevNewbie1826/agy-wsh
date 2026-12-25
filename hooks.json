@@ -18,6 +18,13 @@
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./bin/hook Stop",
+        "timeout": 5
+      }
     ]
   }
 }

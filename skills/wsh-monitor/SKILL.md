@@ -69,7 +69,18 @@ wsh monitor watch \
 - Stop all watches for this conversation:
   `wsh monitor stop --owner "$ANTIGRAVITY_CONVERSATION_ID"`
 - Re-arm paused runaway watch(es): `wsh monitor rearm [<id>]`
-- Resume persistent watches after `agy` restarts (also triggered automatically
-  by a `[agy-wsh]` notice on the first turn after resume):
+- Reconnect persistent watches to this session's delivery door:
   `wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver`
-  Report any offline changes or queued messages it prints to the user once.
+  Kept messages are injected automatically at turn start by the plugin; if a
+  persistent watch still has no working delivery door when a turn ends, the
+  `Stop` hook holds `agy` once with this command.
+
+## Restarting from a launcher
+
+`agy` runs no hook until a turn starts. When a launcher restarts a conversation
+so that it reconnects watches and hears without anybody speaking, start a turn
+on resume:
+
+```sh
+agy --conversation <id> --prompt-interactive '<text>'
+```
