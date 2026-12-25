@@ -1084,4 +1084,112 @@ test("PreInvocation detects transcript CHECKPOINT compaction (turn boundary, mid
   });
   assert.equal(rMalformed.injectSteps?.length, 1);
   assert.match(rMalformed.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+
+  // B1 regression: Turn 1 runs before transcript.jsonl exists (ENOENT); subsequent compaction after Turn 1 AND mid-Turn-1 (>64 KiB) must both be detected
+  const delayedTx = join(appDataDir, "delayed-transcript.jsonl");
+  const delayedPayload = {
+    conversationId: "conv-enoent-turn1",
+    cwd: projectDir,
+    transcriptPath: delayedTx,
+    invocationNum: 0,
+    initialNumSteps: 1,
+  };
+  const rDelayed1 = await handlePreInvocation({ payload: delayedPayload, env, serverInstanceId: "1:d" });
+  assert.match(rDelayed1.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+  // Compaction happens right after Turn 1
+  writeFileSync(
+    delayedTx,
+    [
+      JSON.stringify({ step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", status: "DONE", content: "injected" }),
+      JSON.stringify({ step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "hi" }),
+      JSON.stringify({ step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "hello" }),
+      JSON.stringify({ step_index: 3, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Compacted" }),
+    ].join("\n") + "\n",
+  );
+  const rDelayed2 = await handlePreInvocation({
+    payload: { ...delayedPayload, initialNumSteps: 5 },
+    env,
+    serverInstanceId: "1:d",
+  });
+  assert.equal(rDelayed2.injectSteps?.length, 1);
+  const delayed2Text = rDelayed2.injectSteps[0].systemMessage.systemMessage;
+  assert.match(delayed2Text, /<agy-wsh-habits>/);
+  assert.match(delayed2Text, /Durable rule: keep concise/);
+  assert.match(delayed2Text, /<wsh-skills>/);
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...delayedPayload, initialNumSteps: 7 }, env, serverInstanceId: "1:d" }),
+    {},
+  );
+
+  // Mid-Turn-1 (>64 KiB) auto-compaction after Turn 1 ENOENT
+  const delayedMidTx = join(appDataDir, "delayed-mid-transcript.jsonl");
+  const delayedMidPayload = {
+    conversationId: "conv-enoent-midturn1",
+    cwd: projectDir,
+    transcriptPath: delayedMidTx,
+    invocationNum: 0,
+    initialNumSteps: 1,
+  };
+  await handlePreInvocation({ payload: delayedMidPayload, env, serverInstanceId: "1:d2" });
+  writeFileSync(
+    delayedMidTx,
+    [
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "GENERIC", status: "DONE", content: "x".repeat(70 * 1024) }),
+      JSON.stringify({ step_index: 12, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Auto compact" }),
+    ].join("\n") + "\n",
+  );
+  const rDelayedMid = await handlePreInvocation({
+    payload: { ...delayedMidPayload, invocationNum: 2, initialNumSteps: 13 },
+    env,
+    serverInstanceId: "1:d2",
+  });
+  assert.equal(rDelayedMid.injectSteps?.length, 1);
+  assert.match(rDelayedMid.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+  assert.match(rDelayedMid.injectSteps[0].systemMessage.systemMessage, /Durable rule: keep concise/);
+  assert.match(rDelayedMid.injectSteps[0].systemMessage.systemMessage, /<wsh-skills>/);
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...delayedMidPayload, invocationNum: 3, initialNumSteps: 15 }, env, serverInstanceId: "1:d2" }),
+    {},
+  );
+
+  // Pre-update conversation already compacted before the plugin update restores habits, full memory (no --since), and skills once
+  const preCompactTx = join(appDataDir, "pre-update-compacted.jsonl");
+  writeFileSync(
+    preCompactTx,
+    [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "old turn" }),
+      JSON.stringify({ step_index: 8, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Pre-update compaction" }),
+    ].join("\n") + "\n",
+  );
+  const convDir = join(pluginData, "conversations");
+  mkdirSync(convDir, { recursive: true });
+  writeFileSync(
+    join(convDir, "conv-pre-update-compacted.json"),
+    JSON.stringify({
+      memoryRevision: "m1",
+      skillsRevision: "7517a7a63e5445f8",
+      wshNoticeSent: false,
+      wshChecked: true,
+      serverInstanceId: "1:old",
+      hasWatches: false,
+    }),
+  );
+  const preCompactPayload = {
+    conversationId: "conv-pre-update-compacted",
+    cwd: projectDir,
+    transcriptPath: preCompactTx,
+    invocationNum: 0,
+    initialNumSteps: 10,
+  };
+  const rPreCompact1 = await handlePreInvocation({ payload: preCompactPayload, env, serverInstanceId: "1:old" });
+  assert.equal(rPreCompact1.injectSteps?.length, 1);
+  const preCompactText = rPreCompact1.injectSteps[0].systemMessage.systemMessage;
+  assert.match(preCompactText, /<agy-wsh-habits>[\s\S]*Start your reply[\s\S]*Memory is reference/);
+  assert.match(preCompactText, /Durable rule: keep concise/);
+  assert.match(preCompactText, /<wsh-skills>/);
+  // Next turn stays silent
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...preCompactPayload, initialNumSteps: 12 }, env, serverInstanceId: "1:old" }),
+    {},
+  );
 });
