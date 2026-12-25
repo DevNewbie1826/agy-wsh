@@ -76,6 +76,17 @@ function installContractFakeWsh(binDir, stateFile, callsLog) {
         setTimeout(() => {}, 60000);
         return;
       }
+      if (state.waitMode === "print_then_hang") {
+        const msgs = (state.queues && state.queues[owner]) || [];
+        process.stdout.write(JSON.stringify({ messages: msgs }) + "\\n");
+        setTimeout(() => {}, 60000);
+        return;
+      }
+      if (state.waitMode === "print_then_fail") {
+        const msgs = (state.queues && state.queues[owner]) || [];
+        process.stdout.write(JSON.stringify({ messages: msgs }) + "\\n", () => process.exit(1));
+        return;
+      }
       if (!args.includes("--timeout-ms") || args[args.indexOf("--timeout-ms") + 1] !== "0" || !args.includes("--json")) {
         process.stderr.write("expected --timeout-ms 0 --json\\n");
         process.exit(2);
@@ -582,4 +593,59 @@ test("bin/hook Stop CLI entrypoint outputs strict protojson Stop response", (t) 
   assert.equal(parsed.decision, "continue");
   assert.match(parsed.reason, /wsh monitor resume --owner "\$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver/);
   assert.match(parsed.reason, /mon_cli1/);
+});
+
+test("PreInvocation recovers complete kept messages when wsh monitor wait prints JSON then hangs or exits non-zero", async (t) => {
+  const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
+  const stateFile = join(appDataDir, "wsh-print-hang.json");
+  installContractFakeWsh(binDir, stateFile);
+  const env = { PATH: `${binDir}:${process.env.PATH}`, PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
+
+  // 1) Prints complete JSON answer and hangs past timeoutMs -> must still inject the written messages
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      waitMode: "print_then_hang",
+      monitors: [],
+      queues: {
+        "conv-hang-ok": [
+          { id: "mon_h1", description: "inbox", text: "SAVED_BEFORE_TIMEOUT_1" },
+          { id: "mon_h2", description: "inbox", text: "SAVED_BEFORE_TIMEOUT_2" },
+        ],
+      },
+    }),
+  );
+  const started = Date.now();
+  const rHang = await handlePreInvocation({
+    payload: { conversationId: "conv-hang-ok", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 },
+    env,
+    timeoutMs: 250,
+    serverInstanceId: "1:h",
+  });
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 1_500, `expected bounded timeout, got ${elapsed}ms`);
+  assert.equal(rHang.injectSteps?.length, 1);
+  const hangText = rHang.injectSteps[0].systemMessage.systemMessage;
+  assert.match(hangText, /SAVED_BEFORE_TIMEOUT_1/);
+  assert.match(hangText, /SAVED_BEFORE_TIMEOUT_2/);
+
+  // 2) Prints complete JSON answer and exits non-zero -> must still inject the written messages
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      waitMode: "print_then_fail",
+      monitors: [],
+      queues: {
+        "conv-fail-ok": [{ id: "mon_f1", description: "inbox", text: "SAVED_BEFORE_EXIT1" }],
+      },
+    }),
+  );
+  const rFail = await handlePreInvocation({
+    payload: { conversationId: "conv-fail-ok", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 },
+    env,
+    timeoutMs: 500,
+    serverInstanceId: "1:f",
+  });
+  assert.equal(rFail.injectSteps?.length, 1);
+  assert.match(rFail.injectSteps[0].systemMessage.systemMessage, /SAVED_BEFORE_EXIT1/);
 });
