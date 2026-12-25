@@ -89,9 +89,13 @@ function installContractFakeWsh(binDir, stateFile, callsLog) {
         process.stdout.write(JSON.stringify({ messages: msgs }) + "\\n", () => process.exit(1));
         return;
       }
-      if (!args.includes("--timeout-ms") || args[args.indexOf("--timeout-ms") + 1] !== "0" || !args.includes("--json")) {
-        process.stderr.write("expected --timeout-ms 0 --json\\n");
+      if (!args.includes("--timeout-ms") || !args.includes("--json")) {
+        process.stderr.write("expected --timeout-ms <ms> --json\\n");
         process.exit(2);
+      }
+      const waitTimeoutArg = Number(args[args.indexOf("--timeout-ms") + 1]);
+      if (state.waitMode === "inflight_on_zero" && waitTimeoutArg === 0) {
+        process.exit(3);
       }
       const queues = state.queues || {};
       const ownerQueueFile = ${JSON.stringify(stateFile)} + "." + owner.replace(/[^A-Za-z0-9._-]/g, "_") + ".queue.json";
@@ -686,4 +690,51 @@ test("PreInvocation recovers complete kept messages when wsh monitor wait prints
   });
   assert.equal(rFail.injectSteps?.length, 1);
   assert.match(rFail.injectSteps[0].systemMessage.systemMessage, /SAVED_BEFORE_EXIT1/);
+});
+
+test("PreInvocation retries wait briefly when a disconnected persistent watch has pendingDeliveries momentarily in-flight", async (t) => {
+  const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
+  const stateFile = join(appDataDir, "wsh-inflight.json");
+  const callsLog = join(appDataDir, "inflight-calls.jsonl");
+  const convId = "conv-inflight-1";
+
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      waitMode: "inflight_on_zero",
+      monitors: [
+        {
+          id: "mon_if1",
+          owner: convId,
+          description: "dead-door watch",
+          persistent: true,
+          status: "active",
+          pendingDeliveries: 1,
+          deliveryError: "exit code 1: connection refused",
+        },
+      ],
+      queues: {
+        [convId]: [{ id: "mon_if1", description: "dead-door watch", text: "INFLIGHT_RECOVERED_MSG" }],
+      },
+    }),
+  );
+  installContractFakeWsh(binDir, stateFile, callsLog);
+
+  const env = { PATH: `${binDir}:${process.env.PATH}`, PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
+  const res = await handlePreInvocation({
+    payload: { conversationId: convId, cwd: projectDir, invocationNum: 0, initialNumSteps: 6 },
+    env,
+    serverInstanceId: "200:s2",
+  });
+  assert.equal(res.injectSteps?.length, 1);
+  assert.match(res.injectSteps[0].systemMessage.systemMessage, /INFLIGHT_RECOVERED_MSG/);
+
+  const waitCalls = readFileSync(callsLog, "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l))
+    .filter((a) => a[0] === "monitor" && a[1] === "wait");
+  assert.equal(waitCalls.length, 2);
+  assert.equal(waitCalls[0][waitCalls[0].indexOf("--timeout-ms") + 1], "0");
+  assert.ok(Number(waitCalls[1][waitCalls[1].indexOf("--timeout-ms") + 1]) > 0);
 });
