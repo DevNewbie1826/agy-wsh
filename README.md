@@ -5,7 +5,7 @@ An `agy` and `agyq` plugin that connects conversations to `wsh memory`, `wsh mon
 ## Requirements
 
 - `agy` (or `agyq`) CLI
-- `wsh` on `PATH` with `wsh memory`, `wsh monitor`, and `wsh skills`
+- `wsh` 0.3.0 or newer on `PATH` with `wsh memory`, `wsh monitor`, and `wsh skills`
 - Node.js 18+ on `PATH` (Linux or macOS)
 
 ## Install
