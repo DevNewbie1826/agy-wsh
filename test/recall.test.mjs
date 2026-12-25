@@ -347,7 +347,7 @@ test("R2: watch-delivered wakes and system wakeups bring no notes and do not adv
   assert.equal(saved.turnsSinceMemorySave, 3);
 });
 
-test("R3: reminds once every 10 user turns without a memory save using wsh wording, resets on save, ignores UTC rollover, and skips subagents", async (t) => {
+test("R3: reminds once every 10 user turns without this conversation's own save, ignores external saves, and skips subagents", async (t) => {
   const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
   const blocksFile = join(appDataDir, "blocks.json");
   const projFile = join(appDataDir, "proj.json");
@@ -372,16 +372,22 @@ test("R3: reminds once every 10 user turns without a memory save using wsh wordi
     return res;
   };
 
-  // Turns 1..9: no reminder (even across UTC midnight rollover on Turn 5!)
+  // Turns 1..9: external save by another program on Turn 5 changes shared repo head (sha1 -> sha2) and injects delta,
+  // but must NOT reset this conversation's save counter!
   for (let i = 1; i <= 9; i++) {
     if (i === 5) {
-      writeFileSync(projFile, JSON.stringify({ rev: "sha1@2026-12-26", full: "" }));
+      writeFileSync(projFile, JSON.stringify({ rev: "sha2@2026-12-25", full: "", delta: "<memory-delta>from other process</memory-delta>" }));
     }
     const r = await runUserTurn(`turn ${i}`);
-    assert.deepEqual(r, {}, `unexpected injection on turn ${i}`);
+    if (i === 5) {
+      assert.match(r.injectSteps?.[0]?.systemMessage?.systemMessage || "", /from other process/);
+      assert.doesNotMatch(r.injectSteps?.[0]?.systemMessage?.systemMessage || "", /<memory_notice>/);
+    } else {
+      assert.deepEqual(r, {}, `unexpected injection on turn ${i}`);
+    }
   }
 
-  // Turn 10: reminded once with exact wsh wording
+  // Turn 10: reminded once with exact wsh wording despite the external save on Turn 5
   const r10 = await runUserTurn("turn 10");
   assert.equal(r10.injectSteps?.length, 1);
   assert.equal(r10.injectSteps[0].systemMessage.systemMessage, formatMemorySaveNudge(10));
@@ -390,7 +396,7 @@ test("R3: reminds once every 10 user turns without a memory save using wsh wordi
     "<memory_notice>\n10 user turns since your last memory save. Save durable facts now, or decide nothing qualifies.\n</memory_notice>",
   );
 
-  // Turn 11..14: no reminder; on Turn 14 a failed write and an echo must NOT reset counter
+  // Turn 11..14: no reminder; failed write and echo must NOT reset counter
   for (let i = 11; i <= 14; i++) {
     assert.deepEqual(await runUserTurn(`turn ${i}`), {});
   }
@@ -414,8 +420,9 @@ test("R3: reminds once every 10 user turns without a memory save using wsh wordi
     env,
     serverInstanceId: "1:a",
   });
-  // Successful PostToolUse write resets count at Turn 14
+  // Successful PostToolUse write by this conversation resets count at Turn 14
   assert.equal(isSuccessfulMemorySave('WSH_HOME=/tmp/x wsh memory write ref/a.md --input -', { result: "Command exited with code 0.\n" }), true);
+  assert.equal(isSuccessfulMemorySave('wsh --wsh-home "/tmp/my home" memory edit ref/a.md --input -', { result: "Command exited with code 0.\n" }), true);
   assert.equal(isSuccessfulMemorySave('echo "wsh memory write ref/a.md"', { result: "Command exited with code 0.\n" }), false);
   handlePostToolUse({
     payload: {
@@ -435,13 +442,6 @@ test("R3: reminds once every 10 user turns without a memory save using wsh wordi
   // Turn 24 (10th turn after Turn 14 save): reminds again!
   const r24 = await runUserTurn("turn 24");
   assert.equal(r24.injectSteps?.[0]?.systemMessage?.systemMessage, formatMemorySaveNudge(10));
-
-  // External memory head change (sha1 -> sha2) after 6 turns resets counter cleanly
-  for (let i = 1; i <= 6; i++) assert.deepEqual(await runUserTurn(`post-reset ${i}`), {});
-  writeFileSync(projFile, JSON.stringify({ rev: "sha2@2026-12-26", full: "", delta: "" }));
-  for (let i = 1; i <= 9; i++) assert.deepEqual(await runUserTurn(`after-head-change ${i}`), {});
-  const rAfterHead = await runUserTurn("after-head-change 10");
-  assert.equal(rAfterHead.injectSteps?.[0]?.systemMessage?.systemMessage, formatMemorySaveNudge(10));
 
   // Subagent (rootConversationId !== conversationId) NEVER gets a save reminder across 12 turns
   for (let i = 1; i <= 12; i++) {
