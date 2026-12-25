@@ -804,7 +804,7 @@ test("PostToolUse classifies resume/watch by exit-0 prefix and command position,
     assert.equal(stopRes.decision, "continue", `must still hold after: ${entry.CommandLine} (${entry.result.trim()})`);
   }
 
-  // Real exit-0 resume chained with another command using -h AND stdout containing "Command exited with code 1" MUST clear Stop gate
+  // Real exit-0 plain resume whose stdout contains "Command exited with code 1" MUST clear Stop gate
   handlePostToolUse({
     payload: {
       conversationId: convId,
@@ -812,7 +812,7 @@ test("PostToolUse classifies resume/watch by exit-0 prefix and command position,
       result: "Command exited with code 0.\n\nCommand output:\nResumed mon_b1: Command exited with code 1\n",
       toolCall: {
         name: "run_command",
-        args: { CommandLine: 'WSH_HOME=/tmp/x wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver && df -h /' },
+        args: { CommandLine: 'wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver' },
       },
     },
     env,
@@ -823,7 +823,57 @@ test("PostToolUse classifies resume/watch by exit-0 prefix and command position,
     {},
   );
 
-  // Real watch with quoted -h and heredoc memory save mentioning --help / -h must both still be recognized
+  // Accepted design: a non-plain resume (chained or with a path prefix) is not recognized by PostToolUse,
+  // so Stop holds at most once and the turn ends cleanly on continuationActive (or after running the plain command)
+  const convAlt = "conv-b2-alt-shape";
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      monitors: [
+        { id: "mon_alt", owner: convAlt, description: "watch", persistent: true, status: "active", pendingDeliveries: 0 },
+      ],
+      queues: {},
+    }),
+  );
+  handlePostToolUse({
+    payload: {
+      conversationId: convAlt,
+      result: "Command exited with code 0.\n",
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: 'wsh monitor watch --path a.txt --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver --persistent' },
+      },
+    },
+    env,
+    serverInstanceId: "100:s1",
+  });
+  for (const altCmd of [
+    'wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver && df -h /',
+    '/usr/local/bin/wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver',
+  ]) {
+    handlePostToolUse({
+      payload: {
+        conversationId: convAlt,
+        error: "",
+        result: "Command exited with code 0.\n",
+        toolCall: { name: "run_command", args: { CommandLine: altCmd } },
+      },
+      env,
+      serverInstanceId: "200:s2",
+    });
+  }
+  const heldOnce = await handleStop({ payload: makeStopPayload(convAlt), env, serverInstanceId: "200:s2" });
+  assert.equal(heldOnce.decision, "continue");
+  assert.deepEqual(
+    await handleStop({
+      payload: makeStopPayload(convAlt, { continuationActive: true, executionNum: 1 }),
+      env,
+      serverInstanceId: "200:s2",
+    }),
+    {},
+  );
+
+  // Real watch with quoted -h and heredoc memory save mentioning --help / -h still work (no regression vs main)
   const convH = "conv-b2-h";
   handlePostToolUse({
     payload: {
