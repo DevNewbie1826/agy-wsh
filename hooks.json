@@ -1,5 +1,5 @@
 {
-  "agy-monitor": {
+  "agy-wsh": {
     "PreInvocation": [
       {
         "type": "command",

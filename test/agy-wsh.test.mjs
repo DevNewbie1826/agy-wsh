@@ -21,7 +21,7 @@ function makeTempEnv(t) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const binDir = join(root, "bin");
   const appDataDir = join(root, "app-data");
-  const pluginData = join(appDataDir, "plugin_data", "agy-monitor");
+  const pluginData = join(appDataDir, "plugin_data", "agy-wsh");
   const projectDir = join(root, "project");
   mkdirSync(binDir, { recursive: true });
   mkdirSync(pluginData, { recursive: true });
@@ -438,8 +438,8 @@ test("PreInvocation injects filtered wsh skills once, re-injects only when visib
   const agyHome = join(root, "fake-home");
   const agyAppData = join(agyHome, ".gemini", "antigravity-cli");
   const agyqAppData = join(agyHome, ".agyq", ".gemini", "antigravity-cli");
-  const agyPluginData = join(agyAppData, "plugin_data", "agy-monitor");
-  const agyqPluginData = join(agyqAppData, "plugin_data", "agy-monitor");
+  const agyPluginData = join(agyAppData, "plugin_data", "agy-wsh");
+  const agyqPluginData = join(agyqAppData, "plugin_data", "agy-wsh");
   mkdirSync(agyPluginData, { recursive: true });
   mkdirSync(agyqPluginData, { recursive: true });
 
@@ -589,7 +589,7 @@ test("PreInvocation injects filtered wsh skills once, re-injects only when visib
   // Symlinked ~/.agents/skills directory itself: wsh emits canonical realpath, agy still deduplicates it
   const agyHome2 = join(root, "fake-home-symlink-dir");
   const agyAppData2 = join(agyHome2, ".gemini", "antigravity-cli");
-  const agyPluginData2 = join(agyAppData2, "plugin_data", "agy-monitor");
+  const agyPluginData2 = join(agyAppData2, "plugin_data", "agy-wsh");
   const realGlobalSkillsTarget = join(root, "shared-agents-skills");
   mkdirSync(agyPluginData2, { recursive: true });
   mkdirSync(join(realGlobalSkillsTarget, "symlinked-global"), { recursive: true });

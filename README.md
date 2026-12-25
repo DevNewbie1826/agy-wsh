@@ -1,4 +1,4 @@
-# agy-monitor
+# agy-wsh
 
 An `agy` and `agyq` plugin that connects conversations to `wsh memory`, `wsh monitor`, and `wsh skills`. All memory storage, watching, pacing, batching, persistence, and skill discovery live in `wsh`; this plugin only hooks `agy` into `wsh` and delivers watch notifications back via `agentapi`.
 
@@ -11,14 +11,14 @@ An `agy` and `agyq` plugin that connects conversations to `wsh memory`, `wsh mon
 ## Install
 
 ```sh
-git clone https://github.com/DevNewbie1826/agy-monitor.git
-agy plugin install ./agy-monitor
+bun add -g wishing-cli
+agy plugin install https://github.com/DevNewbie1826/agy-wsh
 ```
 
 For `agyq`, install into `agyq` as well:
 
 ```sh
-agyq plugin install ./agy-monitor
+agyq plugin install https://github.com/DevNewbie1826/agy-wsh
 ```
 
 No MCP server or extra configuration is needed. If `wsh` is missing or too old, `agy` still starts normally and notes it once.

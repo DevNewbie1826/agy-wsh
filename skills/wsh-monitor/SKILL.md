@@ -70,6 +70,6 @@ wsh monitor watch \
   `wsh monitor stop --owner "$ANTIGRAVITY_CONVERSATION_ID"`
 - Re-arm paused runaway watch(es): `wsh monitor rearm [<id>]`
 - Resume persistent watches after `agy` restarts (also triggered automatically
-  by a `[agy-monitor]` notice on the first turn after resume):
+  by a `[agy-wsh]` notice on the first turn after resume):
   `wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver`
   Report any offline changes or queued messages it prints to the user once.
