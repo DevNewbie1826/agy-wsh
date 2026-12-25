@@ -424,6 +424,7 @@ test("R3: reminds once every 10 user turns without this conversation's own save,
   assert.equal(isSuccessfulMemorySave('WSH_HOME=/tmp/x wsh memory write ref/a.md --input -', { result: "Command exited with code 0.\n" }), true);
   assert.equal(isSuccessfulMemorySave('wsh --wsh-home "/tmp/my home" memory edit ref/a.md --input -', { result: "Command exited with code 0.\n" }), true);
   assert.equal(isSuccessfulMemorySave('echo "wsh memory write ref/a.md"', { result: "Command exited with code 0.\n" }), false);
+  assert.equal(["wsh memory write --help", "wsh memory edit a.md -h", "wsh memory delete a.md --help"].some((cmd) => isSuccessfulMemorySave(cmd, { result: "Command exited with code 0.\n" })), false);
   handlePostToolUse({
     payload: {
       conversationId: "conv-r3",
