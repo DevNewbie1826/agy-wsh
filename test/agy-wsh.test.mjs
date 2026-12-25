@@ -158,8 +158,11 @@ test("PreInvocation detects persistent watches after agy restart and clears prom
   };
   const payload = { conversationId: "conv-res-1", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
 
-  // Session 1: initial turn + agent starts persistent watches
-  assert.deepEqual(await handlePreInvocation({ payload, env, serverInstanceId: "100:s1" }), {});
+  // Session 1: initial turn injects habits once (no resume prompt) + agent starts persistent watches
+  const s1Init = await handlePreInvocation({ payload, env, serverInstanceId: "100:s1" });
+  assert.equal(s1Init.injectSteps?.length, 1);
+  assert.match(s1Init.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+  assert.doesNotMatch(s1Init.injectSteps[0].systemMessage.systemMessage, /wsh monitor resume/);
   handlePostToolUse({
     payload: {
       conversationId: "conv-res-1",
@@ -195,6 +198,7 @@ test("PreInvocation detects persistent watches after agy restart and clears prom
   assert.equal(afterRestart.injectSteps?.length, 1);
   const msg = afterRestart.injectSteps[0].systemMessage.systemMessage;
   assert.match(msg, /wsh monitor resume --owner "\$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver/);
+  assert.doesNotMatch(msg, /before answering the user/i);
   assert.match(msg, /mon_cmd1/);
   assert.match(msg, /mon_file1/);
 
@@ -295,7 +299,7 @@ test("PreInvocation preserves multi-byte UTF-8 memory projections split across s
   });
   assert.equal(res.injectSteps?.length, 1);
   const injected = res.injectSteps[0].systemMessage.systemMessage;
-  assert.equal(injected, koreanText);
+  assert.equal(injected.includes(koreanText), true);
   assert.equal(injected.includes("\uFFFD"), false);
 });
 
@@ -303,24 +307,30 @@ test("PreInvocation tells the agent once when wsh is missing or too old, and fai
   const { binDir, pluginData, projectDir } = makeTempEnv(t);
   const payload = { conversationId: "conv-missing", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
 
-  // 1) Missing wsh (PATH has no wsh)
+  // 1) Missing wsh (PATH has no wsh): answer-first only + missing notice once, then silent
   const missingEnv = { PATH: binDir, PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
   const miss1 = await handlePreInvocation({ payload, env: missingEnv, serverInstanceId: "1:a" });
   assert.equal(miss1.injectSteps?.length, 1);
-  assert.match(miss1.injectSteps[0].systemMessage.systemMessage, /wsh is not installed/i);
+  const missMsg = miss1.injectSteps[0].systemMessage.systemMessage;
+  assert.match(missMsg, /<agy-wsh-habits>[\s\S]*Start your reply to each user message/);
+  assert.doesNotMatch(missMsg, /<agy-wsh-habits>[\s\S]*Memory is reference/);
+  assert.match(missMsg, /wsh is not installed/i);
   const miss2 = await handlePreInvocation({ payload, env: missingEnv, serverInstanceId: "1:a" });
   assert.deepEqual(miss2, {});
 
-  // 2) Old wsh (exits 2 on unknown subcommands)
+  // 2) Old wsh (exits 2 on unknown subcommands): answer-first only + too-old notice once, then silent
   makeFakeBin(binDir, "wsh", `process.stderr.write("wsh: Unknown option\\n"); process.exit(2);`);
   const oldPayload = { ...payload, conversationId: "conv-old" };
   const oldEnv = { PATH: `${binDir}:${process.env.PATH}`, PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
   const old1 = await handlePreInvocation({ payload: oldPayload, env: oldEnv, serverInstanceId: "1:a" });
   assert.equal(old1.injectSteps?.length, 1);
-  assert.match(old1.injectSteps[0].systemMessage.systemMessage, /too old/i);
-  assert.match(old1.injectSteps[0].systemMessage.systemMessage, /wsh memory/);
-  assert.match(old1.injectSteps[0].systemMessage.systemMessage, /wsh monitor/);
-  assert.match(old1.injectSteps[0].systemMessage.systemMessage, /wsh skills/);
+  const oldMsg = old1.injectSteps[0].systemMessage.systemMessage;
+  assert.match(oldMsg, /<agy-wsh-habits>[\s\S]*Start your reply to each user message/);
+  assert.doesNotMatch(oldMsg, /<agy-wsh-habits>[\s\S]*Memory is reference/);
+  assert.match(oldMsg, /too old/i);
+  assert.match(oldMsg, /wsh memory/);
+  assert.match(oldMsg, /wsh monitor/);
+  assert.match(oldMsg, /wsh skills/);
   const old2 = await handlePreInvocation({ payload: oldPayload, env: oldEnv, serverInstanceId: "1:a" });
   assert.deepEqual(old2, {});
 
@@ -358,7 +368,7 @@ test("PreInvocation tells the agent once when wsh is missing or too old, and fai
   assert.doesNotMatch(partial2.injectSteps[0].systemMessage.systemMessage, /too old/i);
   assert.match(partial2.injectSteps[0].systemMessage.systemMessage, /mon_1/);
 
-  // 3) Hanging wsh fails open within timeoutMs
+  // 3) Hanging wsh fails open within timeoutMs (still injects answer-first once, then silent)
   makeFakeBin(binDir, "wsh", `setTimeout(() => {}, 60000);`);
   const hangPayload = { ...payload, conversationId: "conv-hang" };
   const started = Date.now();
@@ -369,8 +379,20 @@ test("PreInvocation tells the agent once when wsh is missing or too old, and fai
     serverInstanceId: "1:a",
   });
   const elapsed = Date.now() - started;
-  assert.deepEqual(hangRes, {});
+  assert.equal(hangRes.injectSteps?.length, 1);
+  const hangMsg = hangRes.injectSteps[0].systemMessage.systemMessage;
+  assert.match(hangMsg, /<agy-wsh-habits>[\s\S]*Start your reply to each user message/);
+  assert.doesNotMatch(hangMsg, /Memory is reference/);
   assert.ok(elapsed < 1_500, `expected timeout fail-open < 1500ms, got ${elapsed}ms`);
+  assert.deepEqual(
+    await handlePreInvocation({
+      payload: hangPayload,
+      env: oldEnv,
+      timeoutMs: 250,
+      serverInstanceId: "1:a",
+    }),
+    {},
+  );
 });
 
 test("deliverMessage invokes agentapi with message and redacts secrets from message and errors", (t) => {
@@ -667,10 +689,13 @@ test("PreInvocation fails open when only wsh skills hangs or fails, preserving m
   };
   const payload = { conversationId: "conv-skills-fail", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
 
-  // Turn 1: wsh skills hangs, but memory still injects and hook finishes within timeoutMs
+  // Turn 1: wsh skills hangs, but habits + memory still inject and hook finishes within timeoutMs
   const r1 = await handlePreInvocation({ payload, env, timeoutMs: 250, serverInstanceId: "1:f" });
   assert.equal(r1.injectSteps?.length, 1);
-  assert.equal(r1.injectSteps[0].systemMessage.systemMessage, "<memory>Mem alive</memory>");
+  const msg1 = r1.injectSteps[0].systemMessage.systemMessage;
+  assert.match(msg1, /<agy-wsh-habits>/);
+  assert.match(msg1, /<memory>Mem alive<\/memory>/);
+  assert.ok(msg1.indexOf("<agy-wsh-habits>") < msg1.indexOf("<memory>"));
 
   // Turn 2: wsh skills prints malformed JSON -> fails open, does not poison skillsRevision
   writeFileSync(modeFile, "badjson");
@@ -777,4 +802,526 @@ test("Overlapping PreInvocation and PostToolUse hooks preserve newer state field
   assert.equal(savedB.hasWatches, true);
   assert.equal(savedB.serverInstanceId, "2:post");
   assert.equal(typeof savedB.skillsRevision, "string");
+});
+
+test("PreInvocation injects habits once into pre-update conversations and upgrades when wsh memory recovers", async (t) => {
+  const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
+  const modeFile = join(appDataDir, "wsh-mode.txt");
+  writeFileSync(modeFile, "ok");
+
+  makeFakeBin(
+    binDir,
+    "wsh",
+    `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+    if (args[0] === "memory" && args[1] === "projection") {
+      if (mode === "fail") process.exit(1);
+      const sinceIdx = args.indexOf("--since");
+      const text = sinceIdx >= 0 ? "" : "<memory>Existing memory</memory>";
+      process.stdout.write(JSON.stringify({ revision: "m1", text }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "monitor" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ monitors: [] }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "skills" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ revision: "s1", skills: [{ name: "review", description: "Review", origin: "builtin", path: "/wsh/review/SKILL.md" }] }) + "\\n");
+      process.exit(0);
+    }
+    process.exit(2);
+    `,
+  );
+
+  // Pre-update state file (v2.0.0 schema: no habitsMode, lastCheckpointStep, transcriptOffset)
+  const convDir = join(pluginData, "conversations");
+  mkdirSync(convDir, { recursive: true });
+  writeFileSync(
+    join(convDir, "conv-pre-update.json"),
+    JSON.stringify({
+      memoryRevision: "m1",
+      skillsRevision: "7517a7a63e5445f8",
+      wshNoticeSent: false,
+      wshChecked: true,
+      serverInstanceId: "1:pre",
+      hasWatches: false,
+    }),
+  );
+
+  const env = {
+    PATH: `${binDir}:${process.env.PATH}`,
+    PLUGIN_ROOT: REPO_ROOT,
+    PLUGIN_DATA: pluginData,
+  };
+  const payload = { conversationId: "conv-pre-update", cwd: projectDir, invocationNum: 0, initialNumSteps: 6 };
+
+  // First turn after update injects full habits once (without duplicating unchanged memory)
+  const r1 = await handlePreInvocation({ payload, env, serverInstanceId: "1:pre" });
+  assert.equal(r1.injectSteps?.length, 1);
+  const text1 = r1.injectSteps[0].systemMessage.systemMessage;
+  assert.match(text1, /<agy-wsh-habits>[\s\S]*Start your reply[\s\S]*Memory is reference/);
+  assert.doesNotMatch(text1, /Existing memory/);
+
+  // Second turn injects nothing
+  assert.deepEqual(await handlePreInvocation({ payload, env, serverInstanceId: "1:pre" }), {});
+
+  // Pre-update conversation without wsh gets answer-first once without repeating wshNotice
+  writeFileSync(
+    join(convDir, "conv-pre-no-wsh.json"),
+    JSON.stringify({
+      memoryRevision: null,
+      skillsRevision: null,
+      wshNoticeSent: true,
+      wshChecked: true,
+      serverInstanceId: "1:pre",
+      hasWatches: false,
+    }),
+  );
+  const noWshEnv = { PATH: binDir + "-none", PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
+  const rNoWsh1 = await handlePreInvocation({
+    payload: { ...payload, conversationId: "conv-pre-no-wsh" },
+    env: noWshEnv,
+    serverInstanceId: "1:pre",
+  });
+  assert.equal(rNoWsh1.injectSteps?.length, 1);
+  const noWshText = rNoWsh1.injectSteps[0].systemMessage.systemMessage;
+  assert.match(noWshText, /<agy-wsh-habits>[\s\S]*Start your reply/);
+  assert.doesNotMatch(noWshText, /Memory is reference/);
+  assert.doesNotMatch(noWshText, /wsh is not installed/i);
+  assert.deepEqual(
+    await handlePreInvocation({
+      payload: { ...payload, conversationId: "conv-pre-no-wsh" },
+      env: noWshEnv,
+      serverInstanceId: "1:pre",
+    }),
+    {},
+  );
+
+  // Transient wsh memory failure on turn 1 injects answer-only; recovery on turn 2 injects memory-only upgrade once
+  writeFileSync(modeFile, "fail");
+  const recPayload = { conversationId: "conv-recover", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
+  const rec1 = await handlePreInvocation({ payload: recPayload, env, serverInstanceId: "1:r" });
+  assert.match(rec1.injectSteps[0].systemMessage.systemMessage, /Start your reply/);
+  assert.doesNotMatch(rec1.injectSteps[0].systemMessage.systemMessage, /Memory is reference/);
+
+  writeFileSync(modeFile, "ok");
+  const rec2 = await handlePreInvocation({ payload: recPayload, env, serverInstanceId: "1:r" });
+  const rec2Text = rec2.injectSteps[0].systemMessage.systemMessage;
+  assert.doesNotMatch(rec2Text, /Start your reply/);
+  assert.match(rec2Text, /Memory is reference/);
+  assert.match(rec2Text, /Existing memory/);
+  assert.deepEqual(await handlePreInvocation({ payload: recPayload, env, serverInstanceId: "1:r" }), {});
+});
+
+test("PreInvocation detects transcript CHECKPOINT compaction (turn boundary, mid-turn, rewind, and post-compact recovery)", async (t) => {
+  const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
+  const memModeFile = join(appDataDir, "mem-mode.txt");
+  const callsLog = join(appDataDir, "calls.jsonl");
+  writeFileSync(memModeFile, "ok");
+
+  makeFakeBin(
+    binDir,
+    "wsh",
+    `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify(args) + "\\n");
+    const mode = fs.readFileSync(${JSON.stringify(memModeFile)}, "utf8").trim();
+    if (args[0] === "memory" && args[1] === "projection") {
+      if (mode === "fail") process.exit(1);
+      const sinceIdx = args.indexOf("--since");
+      const text = sinceIdx >= 0 ? "" : "<memory>Durable rule: keep concise</memory>";
+      process.stdout.write(JSON.stringify({ revision: "m1", text }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "monitor" && args[1] === "list") {
+      process.stdout.write(JSON.stringify({ monitors: [] }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "skills" && args[1] === "list") {
+      if (mode === "fail") process.exit(1);
+      process.stdout.write(JSON.stringify({ revision: "s1", skills: [{ name: "review", description: "Review diffs", origin: "builtin", path: "/wsh/review/SKILL.md" }] }) + "\\n");
+      process.exit(0);
+    }
+    process.exit(2);
+    `,
+  );
+
+  const transcriptPath = join(appDataDir, "transcript.jsonl");
+  const appendStep = (obj) => {
+    const existing = (() => {
+      try {
+        return readFileSync(transcriptPath, "utf8");
+      } catch {
+        return "";
+      }
+    })();
+    writeFileSync(transcriptPath, existing + JSON.stringify(obj) + "\n");
+  };
+
+  const env = {
+    PATH: `${binDir}:${process.env.PATH}`,
+    PLUGIN_ROOT: REPO_ROOT,
+    PLUGIN_DATA: pluginData,
+  };
+  const basePayload = {
+    conversationId: "conv-compact-1",
+    cwd: projectDir,
+    transcriptPath,
+    invocationNum: 0,
+    initialNumSteps: 1,
+  };
+
+  // Turn 1: initial injection
+  appendStep({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "hello" });
+  const r1 = await handlePreInvocation({ payload: basePayload, env, serverInstanceId: "1:c" });
+  assert.match(r1.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+  assert.match(r1.injectSteps[0].systemMessage.systemMessage, /Durable rule: keep concise/);
+  assert.match(r1.injectSteps[0].systemMessage.systemMessage, /<wsh-skills>/);
+
+  // Regular tool output mentioning "CHECKPOINT" and a canceled checkpoint must NOT trigger compaction
+  appendStep({ step_index: 2, source: "MODEL", type: "GENERIC", status: "DONE", content: 'Saw literal "CHECKPOINT" text' });
+  appendStep({ step_index: 3, source: "SYSTEM", type: "CHECKPOINT", status: "CANCELED", content: "cancelled" });
+  const callsBeforeMid = readFileSync(callsLog, "utf8").trim().split("\n").length;
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...basePayload, invocationNum: 1, initialNumSteps: 4 }, env, serverInstanceId: "1:c" }),
+    {},
+  );
+  assert.equal(readFileSync(callsLog, "utf8").trim().split("\n").length, callsBeforeMid);
+  assert.deepEqual(await handlePreInvocation({ payload: { ...basePayload, initialNumSteps: 4 }, env, serverInstanceId: "1:c" }), {});
+
+  // Compaction occurs (CHECKPOINT at step 5) -> next turn re-injects habits, full memory (no --since), and skills
+  appendStep({ step_index: 5, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Resuming from a compaction" });
+  appendStep({ step_index: 6, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "continue" });
+  const rAfterCompact = await handlePreInvocation({
+    payload: { ...basePayload, initialNumSteps: 7 },
+    env,
+    serverInstanceId: "1:c",
+  });
+  assert.equal(rAfterCompact.injectSteps?.length, 1);
+  const compactMsg = rAfterCompact.injectSteps[0].systemMessage.systemMessage;
+  assert.match(compactMsg, /<agy-wsh-habits>[\s\S]*Start your reply[\s\S]*Memory is reference/);
+  assert.match(compactMsg, /Durable rule: keep concise/);
+  assert.match(compactMsg, /<wsh-skills>/);
+  // Following turn without new checkpoint is silent again
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...basePayload, initialNumSteps: 9 }, env, serverInstanceId: "1:c" }),
+    {},
+  );
+
+  // Mid-turn automatic compaction (invocationNum > 0, CHECKPOINT at step 12) triggers immediate re-injection
+  appendStep({ step_index: 12, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Auto compaction" });
+  const rMidCompact = await handlePreInvocation({
+    payload: { ...basePayload, invocationNum: 3, initialNumSteps: 13 },
+    env,
+    serverInstanceId: "1:c",
+  });
+  assert.equal(rMidCompact.injectSteps?.length, 1);
+  assert.match(rMidCompact.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+  assert.match(rMidCompact.injectSteps[0].systemMessage.systemMessage, /Durable rule: keep concise/);
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...basePayload, invocationNum: 4, initialNumSteps: 15 }, env, serverInstanceId: "1:c" }),
+    {},
+  );
+
+  // Transient wsh failure immediately after compaction still injects answer-first and clears revisions so next turn recovers full memory + skills
+  writeFileSync(memModeFile, "fail");
+  appendStep({ step_index: 20, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Third compaction" });
+  const rFailCompact = await handlePreInvocation({
+    payload: { ...basePayload, initialNumSteps: 21 },
+    env,
+    serverInstanceId: "1:c",
+  });
+  assert.match(rFailCompact.injectSteps[0].systemMessage.systemMessage, /Start your reply/);
+  assert.doesNotMatch(rFailCompact.injectSteps[0].systemMessage.systemMessage, /Memory is reference/);
+
+  writeFileSync(memModeFile, "ok");
+  const rRecovered = await handlePreInvocation({
+    payload: { ...basePayload, initialNumSteps: 23 },
+    env,
+    serverInstanceId: "1:c",
+  });
+  const recText = rRecovered.injectSteps[0].systemMessage.systemMessage;
+  assert.match(recText, /Memory is reference/);
+  assert.match(recText, /Durable rule: keep concise/);
+  assert.match(recText, /<wsh-skills>/);
+
+  // Rewind shrinks transcript back to step 0 -> subsequent compaction at step 5 is detected again
+  writeFileSync(
+    transcriptPath,
+    JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "hello" }) + "\n",
+  );
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...basePayload, initialNumSteps: 1 }, env, serverInstanceId: "1:c" }),
+    {},
+  );
+  appendStep({ step_index: 5, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Rewound compaction" });
+  const rRewoundCompact = await handlePreInvocation({
+    payload: { ...basePayload, initialNumSteps: 6 },
+    env,
+    serverInstanceId: "1:c",
+  });
+  assert.equal(rRewoundCompact.injectSteps?.length, 1);
+  assert.match(rRewoundCompact.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+
+  // Missing, directory, or malformed transcriptPath fails open without breaking hook
+  const rBadDir = await handlePreInvocation({
+    payload: { ...basePayload, conversationId: "conv-bad-tx-dir", transcriptPath: appDataDir, initialNumSteps: 1 },
+    env,
+    serverInstanceId: "1:c",
+  });
+  assert.equal(rBadDir.injectSteps?.length, 1);
+  assert.match(rBadDir.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+
+  const malformedTx = join(appDataDir, "malformed.jsonl");
+  writeFileSync(malformedTx, 'not json at all\n{"type":"CHECKPOINT", broken}\n{"step_index":1,"type":"OTHER"}\n');
+  const rMalformed = await handlePreInvocation({
+    payload: { ...basePayload, conversationId: "conv-malformed-tx", transcriptPath: malformedTx, initialNumSteps: 1 },
+    env,
+    serverInstanceId: "1:c",
+  });
+  assert.equal(rMalformed.injectSteps?.length, 1);
+  assert.match(rMalformed.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+
+  // B1 regression: Turn 1 runs before transcript.jsonl exists (ENOENT); subsequent compaction after Turn 1 AND mid-Turn-1 (>64 KiB) must both be detected
+  const delayedTx = join(appDataDir, "delayed-transcript.jsonl");
+  const delayedPayload = {
+    conversationId: "conv-enoent-turn1",
+    cwd: projectDir,
+    transcriptPath: delayedTx,
+    invocationNum: 0,
+    initialNumSteps: 1,
+  };
+  const rDelayed1 = await handlePreInvocation({ payload: delayedPayload, env, serverInstanceId: "1:d" });
+  assert.match(rDelayed1.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+  // Compaction happens right after Turn 1
+  writeFileSync(
+    delayedTx,
+    [
+      JSON.stringify({ step_index: 0, source: "SYSTEM_SDK", type: "SYSTEM_MESSAGE", status: "DONE", content: "injected" }),
+      JSON.stringify({ step_index: 1, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "hi" }),
+      JSON.stringify({ step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: "hello" }),
+      JSON.stringify({ step_index: 3, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Compacted" }),
+    ].join("\n") + "\n",
+  );
+  const rDelayed2 = await handlePreInvocation({
+    payload: { ...delayedPayload, initialNumSteps: 5 },
+    env,
+    serverInstanceId: "1:d",
+  });
+  assert.equal(rDelayed2.injectSteps?.length, 1);
+  const delayed2Text = rDelayed2.injectSteps[0].systemMessage.systemMessage;
+  assert.match(delayed2Text, /<agy-wsh-habits>/);
+  assert.match(delayed2Text, /Durable rule: keep concise/);
+  assert.match(delayed2Text, /<wsh-skills>/);
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...delayedPayload, initialNumSteps: 7 }, env, serverInstanceId: "1:d" }),
+    {},
+  );
+
+  // Mid-Turn-1 (>64 KiB) auto-compaction after Turn 1 ENOENT
+  const delayedMidTx = join(appDataDir, "delayed-mid-transcript.jsonl");
+  const delayedMidPayload = {
+    conversationId: "conv-enoent-midturn1",
+    cwd: projectDir,
+    transcriptPath: delayedMidTx,
+    invocationNum: 0,
+    initialNumSteps: 1,
+  };
+  await handlePreInvocation({ payload: delayedMidPayload, env, serverInstanceId: "1:d2" });
+  writeFileSync(
+    delayedMidTx,
+    [
+      JSON.stringify({ step_index: 1, source: "MODEL", type: "GENERIC", status: "DONE", content: "x".repeat(70 * 1024) }),
+      JSON.stringify({ step_index: 12, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Auto compact" }),
+    ].join("\n") + "\n",
+  );
+  const rDelayedMid = await handlePreInvocation({
+    payload: { ...delayedMidPayload, invocationNum: 2, initialNumSteps: 13 },
+    env,
+    serverInstanceId: "1:d2",
+  });
+  assert.equal(rDelayedMid.injectSteps?.length, 1);
+  assert.match(rDelayedMid.injectSteps[0].systemMessage.systemMessage, /<agy-wsh-habits>/);
+  assert.match(rDelayedMid.injectSteps[0].systemMessage.systemMessage, /Durable rule: keep concise/);
+  assert.match(rDelayedMid.injectSteps[0].systemMessage.systemMessage, /<wsh-skills>/);
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...delayedMidPayload, invocationNum: 3, initialNumSteps: 15 }, env, serverInstanceId: "1:d2" }),
+    {},
+  );
+
+  // Pre-update conversation already compacted before the plugin update restores habits, full memory (no --since), and skills once
+  const preCompactTx = join(appDataDir, "pre-update-compacted.jsonl");
+  writeFileSync(
+    preCompactTx,
+    [
+      JSON.stringify({ step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "old turn" }),
+      JSON.stringify({ step_index: 8, source: "SYSTEM", type: "CHECKPOINT", status: "DONE", content: "# Pre-update compaction" }),
+    ].join("\n") + "\n",
+  );
+  const convDir = join(pluginData, "conversations");
+  mkdirSync(convDir, { recursive: true });
+  writeFileSync(
+    join(convDir, "conv-pre-update-compacted.json"),
+    JSON.stringify({
+      memoryRevision: "m1",
+      skillsRevision: "7517a7a63e5445f8",
+      wshNoticeSent: false,
+      wshChecked: true,
+      serverInstanceId: "1:old",
+      hasWatches: false,
+    }),
+  );
+  const preCompactPayload = {
+    conversationId: "conv-pre-update-compacted",
+    cwd: projectDir,
+    transcriptPath: preCompactTx,
+    invocationNum: 0,
+    initialNumSteps: 10,
+  };
+  const rPreCompact1 = await handlePreInvocation({ payload: preCompactPayload, env, serverInstanceId: "1:old" });
+  assert.equal(rPreCompact1.injectSteps?.length, 1);
+  const preCompactText = rPreCompact1.injectSteps[0].systemMessage.systemMessage;
+  assert.match(preCompactText, /<agy-wsh-habits>[\s\S]*Start your reply[\s\S]*Memory is reference/);
+  assert.match(preCompactText, /Durable rule: keep concise/);
+  assert.match(preCompactText, /<wsh-skills>/);
+  // Next turn stays silent
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...preCompactPayload, initialNumSteps: 12 }, env, serverInstanceId: "1:old" }),
+    {},
+  );
+});
+
+test("PreInvocation retries watch resume after first monitor check fails/times out/missing/too_old without extra monitor calls on normal turns", async (t) => {
+  const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
+  const modeFile = join(appDataDir, "mon-mode.txt");
+  const monCallsLog = join(appDataDir, "mon-calls.jsonl");
+  const watchesFile = join(appDataDir, "watches.json");
+  writeFileSync(
+    watchesFile,
+    JSON.stringify({
+      monitors: [{ id: "mon_persist1", description: "owner watch", persistent: true, status: "active", pendingDeliveries: 0 }],
+    }),
+  );
+
+  makeFakeBin(
+    binDir,
+    "wsh",
+    `
+    const fs = require("node:fs");
+    const args = process.argv.slice(2);
+    const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+    if (args[0] === "memory" && args[1] === "projection") {
+      if (mode === "too_old") { process.stderr.write("wsh: unknown subcommand\\n"); process.exit(2); }
+      const sinceIdx = args.indexOf("--since");
+      process.stdout.write(JSON.stringify({ revision: "m1", text: sinceIdx >= 0 ? "" : "" }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "skills" && args[1] === "list") {
+      if (mode === "too_old") { process.stderr.write("wsh: unknown subcommand\\n"); process.exit(2); }
+      process.stdout.write(JSON.stringify({ revision: "s0", skills: [] }) + "\\n");
+      process.exit(0);
+    }
+    if (args[0] === "monitor" && args[1] === "list") {
+      fs.appendFileSync(${JSON.stringify(monCallsLog)}, JSON.stringify({ mode, args }) + "\\n");
+      if (mode === "timeout") { setTimeout(() => {}, 60000); return; }
+      if (mode === "failed") { process.exit(1); }
+      if (mode === "too_old") { process.stderr.write("wsh: unknown subcommand 'monitor'\\n"); process.exit(2); }
+      process.stdout.write(fs.readFileSync(${JSON.stringify(watchesFile)}, "utf8") + "\\n");
+      process.exit(0);
+    }
+    process.exit(2);
+    `,
+  );
+
+  const okEnv = { PATH: `${binDir}:${process.env.PATH}`, PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
+  const missingEnv = { PATH: join(appDataDir, "no-such-bin"), PLUGIN_ROOT: REPO_ROOT, PLUGIN_DATA: pluginData };
+
+  // 1) timeout, failed, too_old, and missing on Turn 1 of a resumed conversation (initialNumSteps > 2) must NOT lock serverInstanceId
+  for (const kind of ["timeout", "failed", "too_old", "missing"]) {
+    const convId = `conv-f3-${kind}`;
+    const payload = { conversationId: convId, cwd: projectDir, invocationNum: 0, initialNumSteps: 5 };
+    writeFileSync(modeFile, kind === "missing" ? "ok" : kind);
+    const r1 = await handlePreInvocation({
+      payload,
+      env: kind === "missing" ? missingEnv : okEnv,
+      timeoutMs: 150,
+      serverInstanceId: "500:same",
+    });
+    assert.equal(r1.injectSteps?.length, 1);
+    const msg1 = r1.injectSteps[0].systemMessage.systemMessage;
+    assert.doesNotMatch(msg1, /wsh monitor resume/);
+    if (kind === "missing") assert.match(msg1, /wsh is not installed/i);
+    if (kind === "too_old") assert.match(msg1, /too old/i);
+
+    const stateAfter1 = JSON.parse(readFileSync(join(pluginData, "conversations", `${convId}.json`), "utf8"));
+    assert.equal(stateAfter1.serverInstanceId, null, `${kind} must not record serverInstanceId`);
+
+    // Still failing/missing on Turn 2: no duplicate notice or habits, serverInstanceId stays null
+    assert.deepEqual(
+      await handlePreInvocation({
+        payload: { ...payload, initialNumSteps: 6 },
+        env: kind === "missing" ? missingEnv : okEnv,
+        timeoutMs: 150,
+        serverInstanceId: "500:same",
+      }),
+      {},
+    );
+    const stateAfter2 = JSON.parse(readFileSync(join(pluginData, "conversations", `${convId}.json`), "utf8"));
+    assert.equal(stateAfter2.serverInstanceId, null, `${kind} Turn 2 must still not record serverInstanceId`);
+
+    // Same agy process ("500:same"), Turn 3 when wsh recovers -> emits resume instruction, no duplicate notice
+    writeFileSync(modeFile, "ok");
+    const r2 = await handlePreInvocation({
+      payload: { ...payload, initialNumSteps: 7 },
+      env: okEnv,
+      timeoutMs: 500,
+      serverInstanceId: "500:same",
+    });
+    assert.equal(r2.injectSteps?.length, 1);
+    const msg2 = r2.injectSteps[0].systemMessage.systemMessage;
+    assert.match(msg2, /wsh monitor resume/);
+    assert.match(msg2, /mon_persist1/);
+    assert.doesNotMatch(msg2, /wsh is not installed|too old/i);
+
+    // After PostToolUse sees resume, next turn on same server is silent
+    handlePostToolUse({
+      payload: {
+        conversationId: convId,
+        toolCall: { name: "run_command", args: { CommandLine: 'wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver' } },
+      },
+      env: okEnv,
+      serverInstanceId: "500:same",
+    });
+    assert.deepEqual(
+      await handlePreInvocation({
+        payload: { ...payload, initialNumSteps: 9 },
+        env: okEnv,
+        timeoutMs: 500,
+        serverInstanceId: "500:same",
+      }),
+      {},
+    );
+  }
+
+  // 2) Normal conversation without watches (R8): Turn 1 ok records serverInstanceId and Turn 2+ skips monitor list (0 calls)
+  writeFileSync(watchesFile, JSON.stringify({ monitors: [] }));
+  writeFileSync(modeFile, "ok");
+  writeFileSync(monCallsLog, "");
+  const normalPayload = { conversationId: "conv-f3-normal-r8", cwd: projectDir, invocationNum: 0, initialNumSteps: 1 };
+  await handlePreInvocation({ payload: normalPayload, env: okEnv, serverInstanceId: "600:n1" });
+  const callsAfterTurn1 = readFileSync(monCallsLog, "utf8").trim().split("\n").filter(Boolean).length;
+  assert.equal(callsAfterTurn1, 1);
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...normalPayload, initialNumSteps: 4 }, env: okEnv, serverInstanceId: "600:n1" }),
+    {},
+  );
+  assert.deepEqual(
+    await handlePreInvocation({ payload: { ...normalPayload, initialNumSteps: 8 }, env: okEnv, serverInstanceId: "600:n1" }),
+    {},
+  );
+  const callsAfterTurn3 = readFileSync(monCallsLog, "utf8").trim().split("\n").filter(Boolean).length;
+  assert.equal(callsAfterTurn3, 1, "normal watch-free conversation must not call monitor list on later turns");
 });
