@@ -769,9 +769,16 @@ test("PostToolUse classifies resume/watch by exit-0 prefix and command position,
   // (d) backgrounded resume, (e) signal-killed resume
   const nonConnectingCalls = [
     { CommandLine: 'grep "wsh monitor resume --deliver agy-wsh-deliver" README.md', result: "Command exited with code 0.\n" },
-    { CommandLine: 'echo "wsh monitor resume --deliver agy-wsh-deliver"', result: "Command exited with code 0.\n" },
+    { CommandLine: 'grep -E "wsh monitor watch|wsh monitor resume" README.md', result: "Command exited with code 0.\n" },
+    { CommandLine: 'echo "note; wsh monitor resume --deliver agy-wsh-deliver"', result: "Command exited with code 0.\n" },
+    {
+      CommandLine: "cat <<'EOF' > doc.md\nwsh monitor resume --owner \"$ANTIGRAVITY_CONVERSATION_ID\" --deliver agy-wsh-deliver\nEOF",
+      result: "Command exited with code 0.\n",
+    },
+    { CommandLine: '# wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver', result: "Command exited with code 0.\n" },
     { CommandLine: "wsh monitor resume --help", result: "Command exited with code 0.\n" },
     { CommandLine: "wsh monitor resume -h", result: "Command exited with code 0.\n" },
+    { CommandLine: "wsh --help monitor resume", result: "Command exited with code 0.\n" },
     { CommandLine: 'wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID"', result: "Command exited with code 2.\n" },
     {
       CommandLine: 'wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver',
@@ -797,7 +804,7 @@ test("PostToolUse classifies resume/watch by exit-0 prefix and command position,
     assert.equal(stopRes.decision, "continue", `must still hold after: ${entry.CommandLine} (${entry.result.trim()})`);
   }
 
-  // Real exit-0 resume whose stdout mentions "Command exited with code 1" MUST be accepted and clear Stop gate
+  // Real exit-0 resume chained with another command using -h AND stdout containing "Command exited with code 1" MUST clear Stop gate
   handlePostToolUse({
     payload: {
       conversationId: convId,
@@ -805,7 +812,7 @@ test("PostToolUse classifies resume/watch by exit-0 prefix and command position,
       result: "Command exited with code 0.\n\nCommand output:\nResumed mon_b1: Command exited with code 1\n",
       toolCall: {
         name: "run_command",
-        args: { CommandLine: 'WSH_HOME=/tmp/x wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver' },
+        args: { CommandLine: 'WSH_HOME=/tmp/x wsh monitor resume --owner "$ANTIGRAVITY_CONVERSATION_ID" --deliver agy-wsh-deliver && df -h /' },
       },
     },
     env,
@@ -815,6 +822,45 @@ test("PostToolUse classifies resume/watch by exit-0 prefix and command position,
     await handleStop({ payload: makeStopPayload(convId), env, serverInstanceId: "200:s2" }),
     {},
   );
+
+  // Real watch with quoted -h and heredoc memory save mentioning --help / -h must both still be recognized
+  const convH = "conv-b2-h";
+  handlePostToolUse({
+    payload: {
+      conversationId: convH,
+      error: "",
+      result: "Command exited with code 0.\n",
+      toolCall: {
+        name: "run_command",
+        args: { CommandLine: "wsh monitor watch --command 'df -h /' --description \"disk\" --owner \"$ANTIGRAVITY_CONVERSATION_ID\" --deliver agy-wsh-deliver --persistent" },
+      },
+    },
+    env,
+    serverInstanceId: "300:s3",
+  });
+  const savedH = JSON.parse(readFileSync(join(pluginData, "conversations", `${convH}.json`), "utf8"));
+  assert.equal(savedH.hasWatches, true);
+  assert.equal(savedH.serverInstanceId, "300:s3");
+
+  const convMem = "conv-b2-mem";
+  const convMemFile = join(pluginData, "conversations", `${convMem}.json`);
+  writeFileSync(convMemFile, JSON.stringify({ turnsSinceMemorySave: 9, userTurns: 9 }));
+  handlePostToolUse({
+    payload: {
+      conversationId: convMem,
+      error: "",
+      result: "Command exited with code 0.\n",
+      toolCall: {
+        name: "run_command",
+        args: {
+          CommandLine: "wsh memory write reference/cli.md --input - <<'EOF'\n{\"scope\":\"project\",\"description\":\"CLI usage\",\"body\":\"Pass --help or -h to inspect flags.\"}\nEOF",
+        },
+      },
+    },
+    env,
+    serverInstanceId: "300:s3",
+  });
+  assert.equal(JSON.parse(readFileSync(convMemFile, "utf8")).turnsSinceMemorySave, 0);
 });
 
 test("Ended persistent watch with pendingDeliveries after agy restart triggers wait retry and Stop hold even without deliveryError", async (t) => {
