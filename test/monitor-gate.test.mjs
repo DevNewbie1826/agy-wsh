@@ -78,7 +78,9 @@ function installContractFakeWsh(binDir, stateFile, callsLog) {
       }
       if (state.waitMode === "print_then_hang") {
         const msgs = (state.queues && state.queues[owner]) || [];
-        process.stdout.write(JSON.stringify({ messages: msgs }) + "\\n");
+        const rem = typeof state.remaining === "number" && state.remaining > 0 ? state.remaining : 0;
+        const body = rem > 0 ? { messages: msgs, remaining: rem } : { messages: msgs };
+        process.stdout.write(JSON.stringify(body) + "\\n");
         setTimeout(() => {}, 60000);
         return;
       }
@@ -102,8 +104,25 @@ function installContractFakeWsh(binDir, stateFile, callsLog) {
       if (msgs.length === 0) {
         process.exit(3);
       }
-      fs.writeFileSync(ownerQueueFile, "[]");
-      process.stdout.write(JSON.stringify({ messages: msgs }) + "\\n", () => process.exit(0));
+      const maxBytes = typeof state.waitMaxBytes === "number" && state.waitMaxBytes > 0 ? state.waitMaxBytes : 0;
+      let batch = msgs;
+      let rest = [];
+      if (maxBytes > 0) {
+        batch = [];
+        let bytes = 0;
+        for (let i = 0; i < msgs.length; i++) {
+          const itemBytes = Buffer.byteLength(msgs[i].text || "", "utf8");
+          if (batch.length > 0 && bytes + itemBytes > maxBytes) {
+            rest = msgs.slice(i);
+            break;
+          }
+          batch.push(msgs[i]);
+          bytes += itemBytes;
+        }
+      }
+      fs.writeFileSync(ownerQueueFile, JSON.stringify(rest));
+      const payload = rest.length > 0 ? { messages: batch, remaining: rest.length } : { messages: batch };
+      process.stdout.write(JSON.stringify(payload) + "\\n", () => process.exit(0));
       return;
     }
     if (args[0] === "monitor" && args[1] === "list") {
@@ -196,10 +215,10 @@ test("PreInvocation injects kept messages via wsh monitor wait --timeout-ms 0 on
   assert.equal(waitCallsAfter, waitCallsBefore);
 });
 
-test("PreInvocation injects 100 large kept messages (>512 KiB) without truncation and isolates two conversations", async (t) => {
+test("PreInvocation injects one bounded batch with remaining count when more messages stay queued and isolates two conversations", async (t) => {
   const { binDir, appDataDir, pluginData, projectDir } = makeTempEnv(t);
-  const stateFile = join(appDataDir, "wsh-100.json");
-  const padding = "x".repeat(6 * 1024);
+  const stateFile = join(appDataDir, "wsh-batch.json");
+  const padding = "x".repeat(1024);
   const msgsA = Array.from({ length: 100 }, (_, i) => ({
     id: "mon_bulk",
     description: "bulk stream",
@@ -210,6 +229,7 @@ test("PreInvocation injects 100 large kept messages (>512 KiB) without truncatio
   writeFileSync(
     stateFile,
     JSON.stringify({
+      waitMaxBytes: 32 * 1024,
       monitors: [
         { id: "mon_bulk", owner: "conv-A", description: "bulk stream", persistent: true, status: "active", pendingDeliveries: 100 },
         { id: "mon_b", owner: "conv-B", description: "other conv", persistent: true, status: "active", pendingDeliveries: 1 },
@@ -238,13 +258,29 @@ test("PreInvocation injects 100 large kept messages (>512 KiB) without truncatio
 
   const textA = resA.injectSteps[0].systemMessage.systemMessage;
   const textB = resB.injectSteps[0].systemMessage.systemMessage;
-  assert.ok(textA.length > 600 * 1024, `expected >600 KiB payload, got ${textA.length}`);
+  // First 32 KiB batch fits 31 messages (each ~1035 B), leaving 69 remaining
   assert.match(textA, /BULK_A_001/);
-  assert.match(textA, /BULK_A_050/);
-  assert.match(textA, /BULK_A_100/);
+  assert.doesNotMatch(textA, /BULK_A_100/);
+  assert.match(textA, /69 more kept messages still queued/);
   assert.doesNotMatch(textA, /ONLY_FOR_CONV_B/);
+  // conv-B had 0 remaining -> no remaining notice
   assert.match(textB, /ONLY_FOR_CONV_B/);
+  assert.doesNotMatch(textB, /more kept message/);
   assert.doesNotMatch(textB, /BULK_A_001/);
+
+  // Draining subsequent turns brings the rest without loss until empty
+  let seenText = textA;
+  for (let turn = 0; turn < 5; turn++) {
+    const next = await handlePreInvocation({
+      payload: { conversationId: "conv-A", cwd: projectDir, invocationNum: 0, initialNumSteps: 4 + turn },
+      env,
+      serverInstanceId: "10:a",
+    });
+    if (!next.injectSteps) break;
+    seenText += "\n" + next.injectSteps[0].systemMessage.systemMessage;
+  }
+  assert.match(seenText, /BULK_A_050/);
+  assert.match(seenText, /BULK_A_100/);
 });
 
 test("Stop holds once after agy restart, monitor restart, or refused deliveries, and lets go once connected or already held", async (t) => {
@@ -606,6 +642,7 @@ test("PreInvocation recovers complete kept messages when wsh monitor wait prints
     stateFile,
     JSON.stringify({
       waitMode: "print_then_hang",
+      remaining: 5,
       monitors: [],
       queues: {
         "conv-hang-ok": [
@@ -628,6 +665,7 @@ test("PreInvocation recovers complete kept messages when wsh monitor wait prints
   const hangText = rHang.injectSteps[0].systemMessage.systemMessage;
   assert.match(hangText, /SAVED_BEFORE_TIMEOUT_1/);
   assert.match(hangText, /SAVED_BEFORE_TIMEOUT_2/);
+  assert.match(hangText, /5 more kept messages still queued/);
 
   // 2) Prints complete JSON answer and exits non-zero -> must still inject the written messages
   writeFileSync(
