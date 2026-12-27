@@ -317,29 +317,161 @@ test("30 concurrent deliveries and 30 concurrent hook runs preserve every notice
   assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 30);
 });
 
-test("notices file compacts past 512 lines while keeping the last 256 IDs", (t) => {
-  const { root, appDataDir, pluginData, home } = makeTempEnv(t);
+test("notices file rotates to .notices.old past 512 lines without losing concurrent IDs across 10 trials", async (t) => {
+  for (let trial = 0; trial < 10; trial += 1) {
+    const { root, binDir, appDataDir, pluginData, home } = makeTempEnv(t);
+    const logFile = join(root, "agentapi.log");
+    const failFlag = join(root, "fail.flag");
+    writeFakeAgentApi(join(appDataDir, "bin"), logFile, failFlag);
+
+    const convId = `conv-rot-${trial}`;
+    const noticesDir = join(pluginData, "conversations");
+    mkdirSync(noticesDir, { recursive: true });
+    const noticesFile = join(noticesDir, `${convId}.notices`);
+    const seedLines = Array.from({ length: 512 }, (_, i) => `old-${i}`).join("\n") + "\n";
+    writeFileSync(noticesFile, seedLines, { mode: 0o600 });
+
+    const baseEnv = {
+      PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}`,
+      HOME: home,
+      PLUGIN_DATA: pluginData,
+      ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+      ANTIGRAVITY_CONVERSATION_ID: convId,
+    };
+
+    const tasks = Array.from({ length: 30 }, (_, i) =>
+      spawnAsync(DELIVER_BIN, [], {
+        env: { ...baseEnv, WSH_MONITOR_NOTICE_IDS: `conc-rot-${i}` },
+        input: `msg-${i}\n`,
+      }),
+    );
+    const results = await Promise.all(tasks);
+    for (const res of results) {
+      assert.equal(res.code, 0, `trial ${trial} failed: ${res.stderr}`);
+    }
+
+    const seen = readDeliveredNoticeIds(pluginData, convId);
+    assert.equal(seen.size, 256, `trial ${trial}: expected 256 window`);
+    for (let i = 0; i < 30; i += 1) {
+      assert.equal(seen.has(`conc-rot-${i}`), true, `trial ${trial} lost conc-rot-${i}`);
+    }
+    assert.equal(readFileSync(join(noticesDir, `${convId}.notices.old`), "utf8").trim().length > 0, true);
+  }
+});
+
+test("PreInvocation fetches the next queued batch in the same turn when an all-seen batch has remaining > 0", async (t) => {
+  const { root, binDir, appDataDir, pluginData, home } = makeTempEnv(t);
   const logFile = join(root, "agentapi.log");
   const failFlag = join(root, "fail.flag");
   writeFakeAgentApi(join(appDataDir, "bin"), logFile, failFlag);
 
-  const baseEnv = {
-    PATH: process.env.PATH || "/usr/bin:/bin",
-    HOME: home,
-    ANTIGRAVITY_APP_DATA_DIR: appDataDir,
-    ANTIGRAVITY_CONVERSATION_ID: "conv-compact",
-  };
-  const batchIds = Array.from({ length: 520 }, (_, i) => `id-${i}`).join(",");
-  const res = deliverMessage({
-    argv: [],
-    env: { ...baseEnv, WSH_MONITOR_NOTICE_IDS: batchIds },
-    message: "big batch",
-  });
-  assert.equal(res.ok, true);
+  const counterFile = join(root, "wait-calls.txt");
+  const fakeWsh = join(binDir, "wsh");
+  writeFileSync(
+    fakeWsh,
+    [
+      "#!/bin/sh",
+      'if [ "$1" = "memory" ] && [ "$2" = "projection" ]; then echo "<memory>ok</memory>"; exit 0; fi',
+      'if [ "$1" = "skills" ] && [ "$2" = "list" ]; then echo "[]"; exit 0; fi',
+      'if [ "$1" = "monitor" ] && [ "$2" = "list" ]; then echo "{\\"monitors\\":[]}"; exit 0; fi',
+      'if [ "$1" = "monitor" ] && [ "$2" = "wait" ]; then',
+      `  n=0; [ -f "${counterFile}" ] && n=$(cat "${counterFile}")`,
+      '  n=$((n + 1))',
+      `  echo "$n" > "${counterFile}"`,
+      '  if [ "$n" = "1" ]; then',
+      '    echo \'{"messages":[{"id":"mon_1","noticeId":"nid-seen-page1","description":"build","text":"ALREADY_SHOWN_PAGE1"}],"remaining":1}\'',
+      '  else',
+      '    echo \'{"messages":[{"id":"mon_1","noticeId":"nid-new-page2","description":"build","text":"UNSEEN_PAGE2_BODY"}],"remaining":0}\'',
+      '  fi',
+      '  exit 0',
+      'fi',
+      'exit 0',
+      "",
+    ].join("\n"),
+  );
+  chmodSync(fakeWsh, 0o755);
 
-  const file = join(pluginData, "conversations", "conv-compact.notices");
-  const lines = readFileSync(file, "utf8").trim().split("\n");
-  assert.equal(lines.length, 256);
-  assert.equal(lines[0], "id-264");
-  assert.equal(lines[255], "id-519");
+  const convId = "conv-remaining-page";
+  const env = {
+    PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}`,
+    HOME: home,
+    PLUGIN_DATA: pluginData,
+    ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+    ANTIGRAVITY_CONVERSATION_ID: convId,
+  };
+
+  // Page 1 notice was already delivered via push.
+  const pushed = deliverMessage({
+    argv: [],
+    env: { ...env, WSH_MONITOR_NOTICE_IDS: "nid-seen-page1" },
+    message: "ALREADY_SHOWN_PAGE1",
+  });
+  assert.equal(pushed.ok, true);
+
+  const hookOut = await handlePreInvocation({
+    payload: { conversationId: convId, invocationNum: 0, cwd: root },
+    env,
+    serverInstanceId: "srv-1",
+  });
+  const injected = hookOut.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.doesNotMatch(injected, /ALREADY_SHOWN_PAGE1/);
+  assert.match(injected, /UNSEEN_PAGE2_BODY/);
+  assert.equal(readFileSync(counterFile, "utf8").trim(), "2");
+  assert.equal(readDeliveredNoticeIds(pluginData, convId).has("nid-new-page2"), true);
+});
+
+test("PreInvocation preserves remaining-queued notice when follow-up wait fails after an all-seen page", async (t) => {
+  const { root, binDir, appDataDir, pluginData, home } = makeTempEnv(t);
+  const logFile = join(root, "agentapi.log");
+  const failFlag = join(root, "fail.flag");
+  writeFakeAgentApi(join(appDataDir, "bin"), logFile, failFlag);
+
+  const counterFile = join(root, "wait-calls-fail.txt");
+  const fakeWsh = join(binDir, "wsh");
+  writeFileSync(
+    fakeWsh,
+    [
+      "#!/bin/sh",
+      'if [ "$1" = "memory" ] && [ "$2" = "projection" ]; then echo "<memory>ok</memory>"; exit 0; fi',
+      'if [ "$1" = "skills" ] && [ "$2" = "list" ]; then echo "[]"; exit 0; fi',
+      'if [ "$1" = "monitor" ] && [ "$2" = "list" ]; then echo "{\\"monitors\\":[]}"; exit 0; fi',
+      'if [ "$1" = "monitor" ] && [ "$2" = "wait" ]; then',
+      `  n=0; [ -f "${counterFile}" ] && n=$(cat "${counterFile}")`,
+      '  n=$((n + 1))',
+      `  echo "$n" > "${counterFile}"`,
+      '  if [ "$n" = "1" ]; then',
+      '    echo \'{"messages":[{"id":"mon_1","noticeId":"nid-seen-fail","description":"build","text":"ALREADY_SHOWN"}],"remaining":2}\'',
+      '    exit 0',
+      '  fi',
+      '  exit 1',
+      'fi',
+      'exit 0',
+      "",
+    ].join("\n"),
+  );
+  chmodSync(fakeWsh, 0o755);
+
+  const convId = "conv-remaining-fail";
+  const env = {
+    PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}`,
+    HOME: home,
+    PLUGIN_DATA: pluginData,
+    ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+    ANTIGRAVITY_CONVERSATION_ID: convId,
+  };
+
+  deliverMessage({
+    argv: [],
+    env: { ...env, WSH_MONITOR_NOTICE_IDS: "nid-seen-fail" },
+    message: "ALREADY_SHOWN",
+  });
+
+  const hookOut = await handlePreInvocation({
+    payload: { conversationId: convId, invocationNum: 0, cwd: root },
+    env,
+    serverInstanceId: "srv-1",
+  });
+  const injected = hookOut.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.doesNotMatch(injected, /ALREADY_SHOWN/);
+  assert.match(injected, /2 more kept messages still queued/);
 });
