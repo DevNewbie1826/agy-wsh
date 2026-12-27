@@ -317,46 +317,40 @@ test("30 concurrent deliveries and 30 concurrent hook runs preserve every notice
   assert.equal(readFileSync(logFile, "utf8").trim().split("\n").length, 30);
 });
 
-test("notices file rotates to .notices.old past 512 lines without losing concurrent IDs across 10 trials", async (t) => {
-  for (let trial = 0; trial < 10; trial += 1) {
-    const { root, binDir, appDataDir, pluginData, home } = makeTempEnv(t);
-    const logFile = join(root, "agentapi.log");
-    const failFlag = join(root, "fail.flag");
-    writeFakeAgentApi(join(appDataDir, "bin"), logFile, failFlag);
+test("readDeliveredNoticeIds reads only the last 16 KiB tail and drops a cut first line", (t) => {
+  const { root, appDataDir, pluginData, home } = makeTempEnv(t);
+  const logFile = join(root, "agentapi.log");
+  const failFlag = join(root, "fail.flag");
+  writeFakeAgentApi(join(appDataDir, "bin"), logFile, failFlag);
 
-    const convId = `conv-rot-${trial}`;
-    const noticesDir = join(pluginData, "conversations");
-    mkdirSync(noticesDir, { recursive: true });
-    const noticesFile = join(noticesDir, `${convId}.notices`);
-    const seedLines = Array.from({ length: 512 }, (_, i) => `old-${i}`).join("\n") + "\n";
-    writeFileSync(noticesFile, seedLines, { mode: 0o600 });
+  const convId = "conv-tail-16k";
+  const noticesDir = join(pluginData, "conversations");
+  mkdirSync(noticesDir, { recursive: true });
+  const noticesFile = join(noticesDir, `${convId}.notices`);
+  // Write 1000 UUID-length IDs (~37 KB > 16 KiB) so the tail read starts mid-line.
+  const seeded = Array.from({ length: 1000 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`);
+  writeFileSync(noticesFile, `${seeded.join("\n")}\n`, { mode: 0o600 });
 
-    const baseEnv = {
-      PATH: `${binDir}:${process.env.PATH || "/usr/bin:/bin"}`,
-      HOME: home,
-      PLUGIN_DATA: pluginData,
-      ANTIGRAVITY_APP_DATA_DIR: appDataDir,
-      ANTIGRAVITY_CONVERSATION_ID: convId,
-    };
+  const baseEnv = {
+    PATH: process.env.PATH || "/usr/bin:/bin",
+    HOME: home,
+    ANTIGRAVITY_APP_DATA_DIR: appDataDir,
+    ANTIGRAVITY_CONVERSATION_ID: convId,
+  };
+  const res = deliverMessage({
+    argv: [],
+    env: { ...baseEnv, WSH_MONITOR_NOTICE_IDS: "00000000-0000-4000-8000-000000001000" },
+    message: "tail append",
+  });
+  assert.equal(res.ok, true);
 
-    const tasks = Array.from({ length: 30 }, (_, i) =>
-      spawnAsync(DELIVER_BIN, [], {
-        env: { ...baseEnv, WSH_MONITOR_NOTICE_IDS: `conc-rot-${i}` },
-        input: `msg-${i}\n`,
-      }),
-    );
-    const results = await Promise.all(tasks);
-    for (const res of results) {
-      assert.equal(res.code, 0, `trial ${trial} failed: ${res.stderr}`);
-    }
-
-    const seen = readDeliveredNoticeIds(pluginData, convId);
-    assert.equal(seen.size, 256, `trial ${trial}: expected 256 window`);
-    for (let i = 0; i < 30; i += 1) {
-      assert.equal(seen.has(`conc-rot-${i}`), true, `trial ${trial} lost conc-rot-${i}`);
-    }
-    assert.equal(readFileSync(join(noticesDir, `${convId}.notices.old`), "utf8").trim().length > 0, true);
-  }
+  // Append-only: file is never shortened, and tail read returns the last 256 IDs cleanly.
+  assert.equal(readFileSync(noticesFile, "utf8").trim().split("\n").length, 1001);
+  const seen = readDeliveredNoticeIds(pluginData, convId);
+  assert.equal(seen.size, 256);
+  assert.equal(seen.has("00000000-0000-4000-8000-000000001000"), true);
+  assert.equal(seen.has("00000000-0000-4000-8000-000000000745"), true);
+  assert.equal(seen.has("00000000-0000-4000-8000-000000000744"), false);
 });
 
 test("PreInvocation fetches the next queued batch in the same turn when an all-seen batch has remaining > 0", async (t) => {
